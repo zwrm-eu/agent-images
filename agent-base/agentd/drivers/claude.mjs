@@ -146,6 +146,77 @@ export const CLAUDE_SESSION_ENV = Object.freeze({
   BASH_MAX_TIMEOUT_MS: String(24 * 60 * 60 * 1000),
 })
 
+// A session's model requests go through the platform when the daemon's own
+// environment points ANTHROPIC_BASE_URL at agentd's broker (#2169: the
+// control plane sets it at boot for an organization that hides personal data
+// from model providers, and Anthropic's own host is closed to the VM). The
+// daemon's environment decides, never a session's: what a session asks for
+// in its own env can't take it off the route.
+function modelRequestsBrokered(daemonEnv) {
+  return /^http:\/\/127\.0\.0\.1:\d+\/anthropic\/?$/.test(String(daemonEnv?.ANTHROPIC_BASE_URL || ''))
+}
+
+// brokeredModelSettings are the Claude Code settings such a session gets.
+// WebFetch asks api.anthropic.com about a domain before every fetch and
+// refuses the fetch when it can't; that check is switched off, or the tool
+// would stop working. Null when the harness talks to Anthropic itself.
+export function brokeredModelSettings(daemonEnv = process.env) {
+  return modelRequestsBrokered(daemonEnv) ? { skipWebFetchPreflight: true } : null
+}
+
+// OFF_ROUTE_ENV names what would take such a session's model requests
+// somewhere the platform doesn't carry them: another cloud's endpoint for
+// the same models, another base URL, headers of the org's choosing. The
+// control plane keeps them out of the VM's environment and out of the
+// secrets it serves (state.PseudonymizedEnvOmits, the same rule); this is
+// the same once more for whatever reached the daemon's own environment
+// another way, a custom image's ENV among them, and for a session's own env.
+const OFF_ROUTE_ENV = new Set([
+  'ANTHROPIC_UNIX_SOCKET', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_FOUNDRY_RESOURCE',
+  'CLAUDE_CODE_API_BASE_URL', 'CLAUDE_CODE_CUSTOM_OAUTH_URL',
+  'CLAUDE_CODE_HOST_AUTH_ENV_VAR', 'CLAUDE_CODE_HOST_CREDS_FILE',
+  '_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL',
+])
+function offRoute(name) {
+  return OFF_ROUTE_ENV.has(name) || name.startsWith('CLAUDE_CODE_USE_') ||
+    (name.startsWith('ANTHROPIC_') && name.endsWith('_BASE_URL'))
+}
+
+// withLoopbackUnproxied adds this machine to a no-proxy list. Claude Code
+// sends its API requests through HTTPS_PROXY or HTTP_PROXY whatever host
+// they go to, the broker on 127.0.0.1 included, unless the list names it:
+// with an org's proxy set, the requests would otherwise leave for the proxy
+// unread by the platform (state.PseudonymizedBootEnv, the same rule).
+function withLoopbackUnproxied(list) {
+  const names = String(list || '').split(/[,\s]+/).filter(Boolean)
+  for (const name of ['127.0.0.1', 'localhost']) if (!names.includes(name)) names.push(name)
+  return names.join(',')
+}
+
+// brokeredModelEnv is the environment such a session's harness starts with:
+// env without what would take it off the route, with the daemon's own base
+// URL whatever the session named, the broker never reached through a proxy,
+// and with Claude Code's mark that the host chooses the provider, which
+// makes it leave provider and base URL settings out of the settings files it
+// reads (a repository or the agent itself can write those, and they
+// otherwise win over the environment). env itself when the harness talks to
+// Anthropic directly.
+//
+// Under the mark Claude Code also keeps its own credentials out of the
+// commands it runs: a `claude` or a script the agent starts from the Bash
+// tool finds no ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN there.
+export function brokeredModelEnv(env, daemonEnv = process.env) {
+  if (!modelRequestsBrokered(daemonEnv)) return env
+  const out = {}
+  for (const [name, value] of Object.entries(env)) if (!offRoute(name)) out[name] = value
+  out.ANTHROPIC_BASE_URL = daemonEnv.ANTHROPIC_BASE_URL
+  out.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1'
+  const unproxied = withLoopbackUnproxied([out.NO_PROXY, out.no_proxy].filter(Boolean).join(','))
+  out.NO_PROXY = unproxied
+  out.no_proxy = unproxied
+  return out
+}
+
 // classifyRunError turns a raw SDK/child-process death into a human-readable
 // cause the operator can act on (#793), keeping the raw string as `detail`.
 // The Agent SDK surfaces the claude subprocess dying as
@@ -456,9 +527,12 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
   const claudeExecutable = resolveClaudeExecutable()
   h.log(`claude session: using CLI at ${claudeExecutable}`)
 
+  const env = brokeredModelEnv({ ...CLAUDE_SESSION_ENV, ...process.env, ...(spec.env || {}) })
+  const brokered = brokeredModelSettings()
+  if (brokered) h.log('claude session: model requests go through the platform')
   const options = {
     cwd: spec.cwd || process.env.HOME || '/home/agent',
-    env: { ...CLAUDE_SESSION_ENV, ...process.env, ...(spec.env || {}) },
+    env,
     pathToClaudeCodeExecutable: claudeExecutable,
     includePartialMessages: true,
     abortController,
@@ -505,7 +579,12 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
     stderr: (line) => h.log('[claude stderr]', line),
     ...(spec.model ? { model: spec.model } : {}),
     ...(spec.resume_sdk_session_id ? { resume: spec.resume_sdk_session_id } : {}),
-    ...(spec.effort ? { extraArgs: { effort: spec.effort } } : {}),
+    ...(spec.effort || brokered ? {
+      extraArgs: {
+        ...(spec.effort ? { effort: spec.effort } : {}),
+        ...(brokered ? { settings: JSON.stringify(brokered) } : {}),
+      },
+    } : {}),
     // Connector tools (#730): the CP passes SDK mcpServers entries verbatim —
     // typically one http entry (gateway endpoint + platform bearer token).
     // Tool calls surface as mcp__{server}__{tool} through canUseTool. The

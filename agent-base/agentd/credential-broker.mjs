@@ -10,6 +10,28 @@ const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-au
 
 const EXPIRY_MARGIN_MS = 30_000
 
+// A harness's own requests to its vendor, carried through the platform when
+// the workspace's organization hides personal data from model providers
+// (#2169). The harness is pointed at the broker instead of at its vendor
+// (ANTHROPIC_BASE_URL in the VM's environment, set by the control plane),
+// on the stable port, so chats, runs and a harness someone starts in a
+// terminal all go the same way. Only these calls exist here: anything else a
+// harness sends to its base URL (Claude Code's HEAD /api/hello) is a 404.
+export const VENDOR_BASE = { anthropic: '/anthropic' }
+const VENDOR_ROUTES = new Map([
+  ['/anthropic/v1/messages', '/v1/anthropic/v1/messages'],
+  ['/anthropic/v1/messages/count_tokens', '/v1/anthropic/v1/messages/count_tokens'],
+])
+// On that hop Authorization is the workspace's identity for the platform,
+// so the harness's own credential for its vendor travels beside it.
+const UPSTREAM_AUTHORIZATION = 'x-zwrm-upstream-authorization'
+const UPSTREAM_API_KEY = 'x-zwrm-upstream-api-key'
+// The platform marks an answer it passed on from the vendor as it came. A
+// 401 so marked is the vendor refusing the harness's credential, which is
+// the harness's to read: renewing the workspace's identity and sending the
+// request again would be wrong twice.
+const UPSTREAM_ANSWERED = 'x-zwrm-upstream'
+
 // One identity channel per audience: the CLI never receives the session's
 // callback/connector bearer. Each channel coalesces and backs off renewal.
 class RenewableIdentity {
@@ -187,7 +209,7 @@ export class CredentialBroker {
       const headers = new Headers(init.headers)
       headers.set('authorization', `Bearer ${token}`)
       const res = await this.fetch(target, { ...init, headers, redirect: 'manual' })
-      if (res.status !== 401 || attempt === 1) return res
+      if (res.status !== 401 || attempt === 1 || res.headers.has(UPSTREAM_ANSWERED)) return res
       await res.body?.cancel()
     }
   }
@@ -209,11 +231,31 @@ export class CredentialBroker {
       }
       let route = sessionProxy ? this.routes.get(path.pathname) : null
       if (!sessionProxy && path.pathname === '/gateway/chat/completions') route = { url: new URL('/v1/openai/chat/completions', this.platformURL), sessionID: '' }
+      // A vendor route works for the workspace, not for one session: a
+      // harness in a terminal has no session, and nothing is booked to one.
+      const vendor = !sessionProxy && req.method === 'POST' && VENDOR_ROUTES.has(path.pathname)
+      if (vendor) route = { url: new URL(VENDOR_ROUTES.get(path.pathname) + path.search, this.platformURL), sessionID: '' }
       if (!route || !['GET', 'POST', 'DELETE'].includes(req.method)) { res.writeHead(404).end(); return }
-      if (path.search) { res.writeHead(400).end(); return }
+      // A vendor's API takes parameters in the query (?beta=true); nothing
+      // else here does.
+      if (path.search && !vendor) { res.writeHead(400).end(); return }
       const headers = new Headers()
       for (const [key, value] of Object.entries(req.headers)) {
+        if (vendor && (key === UPSTREAM_AUTHORIZATION || key === UPSTREAM_API_KEY)) continue
         if (!HOP_HEADERS.includes(key) && key !== 'content-length' && value !== undefined) headers.set(key, Array.isArray(value) ? value.join(', ') : value)
+      }
+      if (vendor) {
+        if (req.headers.authorization) headers.set(UPSTREAM_AUTHORIZATION, req.headers.authorization)
+        if (req.headers['x-api-key']) headers.set(UPSTREAM_API_KEY, req.headers['x-api-key'])
+        // The harness has no credential for its vendor: answered here, in
+        // the vendor's own shape, without spending the workspace's identity
+        // on a request that can only be refused.
+        if (!headers.has(UPSTREAM_AUTHORIZATION) && !headers.has(UPSTREAM_API_KEY)) {
+          req.resume()
+          res.writeHead(401, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'The request carries no credential for the model provider.' } }))
+          return
+        }
       }
       const chunks = []
       let length = 0
@@ -224,7 +266,7 @@ export class CredentialBroker {
       // Redirects must never send a harness or bearer to an untrusted origin.
       if (upstream.status >= 300 && upstream.status < 400) { await upstream.body?.cancel(); throw new Error('platform proxy refused a redirect') }
       const responseHeaders = {}
-      upstream.headers.forEach((value, key) => { if (!HOP_HEADERS.includes(key) && !['content-encoding', 'content-length', 'set-cookie'].includes(key)) responseHeaders[key] = value })
+      upstream.headers.forEach((value, key) => { if (!HOP_HEADERS.includes(key) && !['content-encoding', 'content-length', 'set-cookie', UPSTREAM_ANSWERED].includes(key)) responseHeaders[key] = value })
       res.writeHead(upstream.status, responseHeaders)
       if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), res)
       else res.end()

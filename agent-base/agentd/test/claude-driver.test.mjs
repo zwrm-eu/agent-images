@@ -5,7 +5,7 @@
 // the test scripts the messages the CLI would send back.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { CLAUDE_SESSION_ENV, classifyRunError, createClaudeDriver } from '../drivers/claude.mjs'
+import { CLAUDE_SESSION_ENV, brokeredModelEnv, brokeredModelSettings, classifyRunError, createClaudeDriver } from '../drivers/claude.mjs'
 import { TurnEventContext } from '../turn-events.mjs'
 import { createTaskLedger, levelTaskTtlMs } from '../drivers/claude-tasks.mjs'
 
@@ -826,4 +826,54 @@ test('any other error result keeps its own text, even one quoting the diagnostic
 test('a kill the error names still reads as out of memory, ahead of the diagnostic', () => {
   const c = classifyRunError(new Error(`${ERROR_RESULT} [ede_diagnostic] result_type=user terminated by signal SIGKILL`))
   assert.equal(c.cause, 'oom')
+})
+
+// A session whose model requests go through the platform (#2169) can't ask
+// api.anthropic.com about a domain before a fetch, so that check is off.
+// Any other base URL, an org's own gateway included, changes nothing.
+test('brokered model requests switch off the WebFetch preflight', () => {
+  assert.deepEqual(brokeredModelSettings({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:9925/anthropic' }), { skipWebFetchPreflight: true })
+  assert.deepEqual(brokeredModelSettings({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:9925/anthropic/' }), { skipWebFetchPreflight: true })
+  for (const base of [undefined, '', 'https://api.anthropic.com', 'https://gateway.example.com/anthropic', 'http://127.0.0.1:9925/gateway', 'http://127.0.0.1.evil.example/anthropic']) {
+    assert.equal(brokeredModelSettings({ ANTHROPIC_BASE_URL: base }), null, String(base))
+  }
+  assert.equal(brokeredModelSettings(null), null)
+})
+
+// Such a session's harness starts without what would take its model requests
+// off the route, whatever put it into the daemon's environment, and with
+// Claude Code's mark that the host chooses the provider. The harness's own
+// credential stays. The daemon's own environment decides: a session's env
+// can neither leave the route nor join it. A proxy never gets the requests
+// meant for the broker. A session that talks to Anthropic itself is left
+// alone.
+test('brokered model requests start from an environment that keeps them on the route', () => {
+  const daemon = { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9925/anthropic' }
+  const env = {
+    ...daemon, CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat', ANTHROPIC_API_KEY: 'sk-ant-api', ANTHROPIC_AUTH_TOKEN: 'tok',
+    CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_SOMETHING_NEW: '1', ANTHROPIC_BEDROCK_BASE_URL: 'https://bedrock.example',
+    ANTHROPIC_CUSTOM_HEADERS: 'X-Team: a', ANTHROPIC_UNIX_SOCKET: '/tmp/s', _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: '1', PATH: '/usr/bin',
+  }
+  const kept = {
+    ANTHROPIC_BASE_URL: 'http://127.0.0.1:9925/anthropic', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat', ANTHROPIC_API_KEY: 'sk-ant-api', ANTHROPIC_AUTH_TOKEN: 'tok',
+    PATH: '/usr/bin', CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1', NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+  }
+  assert.deepEqual(brokeredModelEnv(env, daemon), kept)
+
+  // What a session names for itself changes nothing.
+  assert.deepEqual(brokeredModelEnv({
+    ...env, ANTHROPIC_BASE_URL: 'https://gateway.example.com', CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '', CLAUDE_CODE_USE_VERTEX: '1',
+  }, daemon), kept)
+
+  // An org's proxy keeps what it had and loses the broker.
+  const proxied = brokeredModelEnv({ ...env, HTTPS_PROXY: 'http://proxy.corp:3128', NO_PROXY: 'corp.internal, localhost', no_proxy: '10.0.0.0/8' }, daemon)
+  assert.equal(proxied.HTTPS_PROXY, 'http://proxy.corp:3128')
+  assert.equal(proxied.NO_PROXY, 'corp.internal,localhost,10.0.0.0/8,127.0.0.1')
+  assert.equal(proxied.no_proxy, proxied.NO_PROXY)
+
+  const direct = { ANTHROPIC_API_KEY: 'sk-ant-api', CLAUDE_CODE_USE_BEDROCK: '1' }
+  assert.equal(brokeredModelEnv(direct, {}), direct)
+  // A session that names the broker in a VM that isn't on the route stays as it asked.
+  const asked = { ...direct, ANTHROPIC_BASE_URL: 'http://127.0.0.1:9925/anthropic' }
+  assert.equal(brokeredModelEnv(asked, { ANTHROPIC_API_KEY: 'sk-ant-api' }), asked)
 })

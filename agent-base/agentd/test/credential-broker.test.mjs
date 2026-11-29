@@ -275,3 +275,112 @@ test('a refused bearer and a refused renewal behind it give up after the same co
   assert.equal(state.renewals, MAX_RENEWAL_REFUSALS)
   assert.equal(stops.length, 1)
 })
+
+// A harness's own requests to its vendor (#2169): the broker carries them to
+// the platform under the workspace's identity, with the harness's own
+// credential beside it, and passes the vendor's answer back as it came.
+async function vendorEnvironment(t) {
+  const state = { minted: 0, requests: [], answer: null }
+  const server = createServer(async (req, res) => {
+    if (req.url.startsWith('/agent/identity/')) {
+      state.minted++
+      const issued_at = Math.floor(Date.now() / 1000)
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ token: `zwai1.test.${state.minted}`, issued_at, expires_at: issued_at + 3600 }))
+      return
+    }
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    state.requests.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() })
+    if (state.answer) { state.answer(req, res); return }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': 'req_1', 'x-zwrm-upstream': 'anthropic' })
+    res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${server.address().port}`
+  const broker = await new CredentialBroker({ metadataURL: url, platformURL: url, machineID: 'machine' }).start(0)
+  t.after(async () => { await broker.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) })
+  await broker.get()
+  return { state, broker }
+}
+
+test('a harness reaches its vendor through the platform, its own credential beside the workspace identity', async t => {
+  const { state, broker } = await vendorEnvironment(t)
+  const base = broker.url + '/anthropic'
+
+  // A claude.ai login: the query, the request's own headers and the body
+  // travel on; the workspace's identity takes Authorization.
+  let res = await fetch(base + '/v1/messages?beta=true', {
+    method: 'POST',
+    headers: { authorization: 'Bearer sk-ant-oat-harness', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'oauth-2025-04-20', 'content-type': 'application/json', cookie: 'a=b', 'x-zwrm-upstream-api-key': 'smuggled' },
+    body: '{"messages":[]}',
+  })
+  assert.equal(res.status, 200)
+  assert.equal(await res.text(), 'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+  assert.equal(res.headers.get('request-id'), 'req_1')
+  assert.equal(res.headers.get('x-zwrm-upstream'), null, 'the platform marker is the broker\'s to read, not the harness\'s')
+  let got = state.requests.at(-1)
+  assert.equal(got.url, '/v1/anthropic/v1/messages?beta=true')
+  assert.equal(got.headers.authorization, 'Bearer zwai1.test.1')
+  assert.equal(got.headers['x-zwrm-upstream-authorization'], 'Bearer sk-ant-oat-harness')
+  assert.equal(got.headers['x-zwrm-upstream-api-key'], undefined, 'a header the harness set itself is not passed on')
+  assert.equal(got.headers['anthropic-version'], '2023-06-01')
+  assert.equal(got.headers['anthropic-beta'], 'oauth-2025-04-20')
+  assert.equal(got.headers.cookie, undefined)
+  assert.equal(got.body, '{"messages":[]}')
+
+  // An API key, and the token count.
+  res = await fetch(base + '/v1/messages/count_tokens', { method: 'POST', headers: { 'x-api-key': 'sk-ant-api', 'content-type': 'application/json' }, body: '{}' })
+  assert.equal(res.status, 200)
+  await res.text()
+  got = state.requests.at(-1)
+  assert.equal(got.url, '/v1/anthropic/v1/messages/count_tokens')
+  assert.equal(got.headers['x-zwrm-upstream-api-key'], 'sk-ant-api')
+  assert.equal(got.headers['x-zwrm-upstream-authorization'], undefined)
+  assert.equal(got.headers['x-api-key'], undefined)
+
+  // No credential for the vendor: answered here, and the platform is not asked.
+  const unasked = state.requests.length
+  res = await fetch(base + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  assert.equal(res.status, 401)
+  assert.equal((await res.json()).error.type, 'authentication_error')
+  assert.equal(state.requests.length, unasked)
+  assert.equal(state.minted, 1, 'the workspace identity was not renewed over it')
+
+  // Nothing else a harness asks its base URL for exists here.
+  const before = state.requests.length
+  for (const [method, path] of [['HEAD', '/api/hello'], ['GET', '/v1/models'], ['GET', '/v1/messages'], ['POST', '/v1/complete'], ['POST', '/v1/messages/batches']]) {
+    assert.equal((await fetch(base + path, { method })).status, 404, `${method} ${path}`)
+  }
+  assert.equal(state.requests.length, before, 'nothing unknown reaches the platform')
+  // And only the stable port serves it: a session's proxy has its own routes.
+  assert.equal((await fetch(broker.proxyURL + '/anthropic/v1/messages', { method: 'POST', body: '{}' })).status, 404)
+})
+
+test('the vendor refusing the harness\'s credential is not the platform refusing the workspace', async t => {
+  const { state, broker } = await vendorEnvironment(t)
+  const call = () => fetch(broker.url + '/anthropic/v1/messages', { method: 'POST', headers: { 'x-api-key': 'sk-ant-expired' }, body: '{}' })
+
+  // The vendor's own 401, marked by the platform: passed on once, and the
+  // workspace's identity stays as it is.
+  state.answer = (req, res) => { res.writeHead(401, { 'content-type': 'application/json', 'request-id': 'req_2', 'x-zwrm-upstream': 'anthropic' }); res.end('{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}') }
+  let res = await call()
+  assert.equal(res.status, 401)
+  assert.match(await res.text(), /authentication_error/)
+  assert.equal(state.requests.length, 1, 'the request was not sent again')
+  assert.equal(state.minted, 1, 'the identity was not renewed')
+
+  // The platform's own 401: the identity is renewed and the request sent
+  // again, as on every other route.
+  let refusals = 0
+  state.answer = (req, res) => {
+    if (refusals++ === 0) { res.writeHead(401).end('expired'); return }
+    res.writeHead(200, { 'content-type': 'application/json', 'x-zwrm-upstream': 'anthropic' }); res.end('{}')
+  }
+  res = await call()
+  assert.equal(res.status, 200)
+  await res.text()
+  assert.equal(state.requests.length, 3)
+  assert.equal(state.minted, 2)
+  assert.equal(state.requests.at(-1).headers.authorization, 'Bearer zwai1.test.2')
+})
