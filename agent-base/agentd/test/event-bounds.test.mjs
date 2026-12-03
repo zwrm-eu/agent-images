@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import {
   boundEventPayload,
   DeviceScreens,
+  entryWithoutScreens,
   DEVICE_SCREEN_PLACEHOLDER,
   jsonBytes,
   rejectedEventStub,
@@ -286,4 +287,24 @@ test('a device tool result loses its image, and the same call only', () => {
   assert.ok(JSON.stringify(payload).includes('iVBORw0K'), "the caller's payload is left alone")
 
   for (const p of [null, undefined, 'text', { type: 'status' }, { message: { content: 'hi' } }]) assert.equal(screens.strip(p), p)
+})
+
+// The same for a conversation kept in the control plane (#2474).
+test("pi's own entry of a device tool result loses its image", () => {
+  const image = { type: 'image', data: 'iVBORw0K', mimeType: 'image/png' }
+  const text = { type: 'text', text: 'The window, 800×600 pixels' }
+  const entry = (toolName) => ({
+    type: 'message', id: 'e1', parentId: null,
+    message: { role: 'toolResult', toolCallId: 'c', toolName, content: [image, text], details: { content: [image] } },
+  })
+  const other = entry('mcp__chrome__screenshot')
+  assert.equal(entryWithoutScreens(other), other, 'another tool keeps its image')
+
+  const device = entry('mcp__device__screenshot_window')
+  const out = entryWithoutScreens(device)
+  const placeholder = { type: 'text', text: DEVICE_SCREEN_PLACEHOLDER }
+  assert.deepEqual(out, { ...device, message: { ...device.message, content: [placeholder, text], details: { content: [placeholder] } } })
+  assert.ok(JSON.stringify(device).includes('iVBORw0K'), 'the model still has it')
+
+  for (const e of [null, { type: 'session' }, { type: 'message', message: { role: 'user', content: [image] } }]) assert.equal(entryWithoutScreens(e), e)
 })

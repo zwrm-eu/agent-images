@@ -88,6 +88,17 @@ test('a conversation that went to another process or was deleted is left alone',
   }
 })
 
+test("a screenshot of a person's own screen is not saved", async () => {
+  const broker = stub()
+  const t = transcript(broker)
+  const image = { type: 'image', data: 'iVBORw0K', mimeType: 'image/png' }
+  t.source = () => [{ type: 'message', message: { role: 'toolResult', toolName: 'mcp__device__screenshot_window', content: [image] } }]
+  await t.save()
+  assert.equal(broker.calls.length, 1)
+  assert.ok(!JSON.stringify(broker.calls[0].body).includes('iVBORw0K'))
+  assert.ok(t.source()[0].message.content[0] === image, 'the model still has it')
+})
+
 test('large entries go in batches', async () => {
   const broker = stub()
   const t = transcript(broker)

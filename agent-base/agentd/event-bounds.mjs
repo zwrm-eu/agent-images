@@ -135,6 +135,15 @@ export class DeviceScreens {
   }
 }
 
+// entryWithoutScreens is the same for a conversation kept in the control plane
+// (#2474), whose entries are pi's own: the result of a device tool is saved
+// without its image. Returns entry itself unless it is one.
+export function entryWithoutScreens(entry) {
+  const m = entry?.type === 'message' ? entry.message : null
+  if (m?.role !== 'toolResult' || typeof m.toolName !== 'string' || !m.toolName.startsWith('mcp__device__')) return entry
+  return rewrite(entry, { object: dropScreenNode })
+}
+
 // The marker item is an object with a type, so code walking content blocks
 // by type skips it like any block it does not know.
 function shortenArray(arr) {
