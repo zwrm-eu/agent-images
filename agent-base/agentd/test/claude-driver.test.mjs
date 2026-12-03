@@ -46,7 +46,7 @@ function fakeQuery() {
         if (fake.setModeError) throw fake.setModeError
       },
       supportedCommands: async () => [],
-      getContextUsage: async () => ({}),
+      getContextUsage: async () => fake.contextUsage ?? {},
     }
   }
   return fake
@@ -739,6 +739,34 @@ test('forceStop kills a CLI that will not leave, through the abort the SDK honou
   assert.deepEqual(events.slice(mark).map((e) => e.type), [], 'still no session.ended or session.error')
 })
 
+test("after a compaction the context meter keeps the model's window, not the point Claude Code compacts at", async () => {
+  const { driver, fake, events } = build()
+  fake.contextUsage = { totalTokens: 12_000, maxTokens: 400_000, rawMaxTokens: 400_000 }
+  driver.queueMessage('first')
+  fake.send(init)
+  fake.send({
+    type: 'assistant',
+    parent_tool_use_id: null,
+    message: { content: [{ type: 'text', text: 'hi' }], usage: { input_tokens: 10, output_tokens: 90 } },
+  })
+  fake.send({ ...result, modelUsage: { 'claude-opus-5-5': { contextWindow: 1_000_000 } } })
+  await until(events, (ev) => ev.some((e) => e.type === 'turn.completed'), 'the first turn to end')
+  // A turn that made no call says nothing about the model in use.
+  driver.queueMessage('second')
+  fake.send({ ...result, modelUsage: { 'claude-haiku-5-5': { contextWindow: 200_000 } } })
+  await until(events, (ev) => ev.filter((e) => e.type === 'turn.completed').length === 2, 'the second turn to end')
+  const compacted = driver.compact({})
+  await until(events, () => fake.prompts.length === 3, 'the compact command to reach the CLI')
+  fake.send(init)
+  fake.send({ type: 'system', subtype: 'status', status: null, compact_result: 'success' })
+  fake.send({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 10, post_tokens: 2 } })
+  fake.send(result)
+  await compacted
+  await until(events, (ev) => ev.filter((e) => e.type === 'context.usage').length === 2, 'the reading')
+  assert.deepEqual(events.filter((e) => e.type === 'context.usage').map((e) => e.payload), [{ tokens: 100, window: 1_000_000 }, { tokens: 12_000, window: 1_000_000 }])
+  fake.end()
+})
+
 test("each turn's context usage is its own: a turn with no call reports none (#2095)", async () => {
   const { driver, fake, events } = build()
   const turnsDone = (n) => (ev) => ev.filter((e) => e.type === 'turn.completed').length >= n
@@ -852,7 +880,7 @@ test('brokered model requests start from an environment that keeps them on the r
   const env = {
     ...daemon, CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat', ANTHROPIC_API_KEY: 'sk-ant-api', ANTHROPIC_AUTH_TOKEN: 'tok',
     CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_SOMETHING_NEW: '1', ANTHROPIC_BEDROCK_BASE_URL: 'https://bedrock.example',
-    ANTHROPIC_CUSTOM_HEADERS: 'X-Team: a', ANTHROPIC_UNIX_SOCKET: '/tmp/s', _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: '1', PATH: '/usr/bin',
+    ANTHROPIC_CUSTOM_HEADERS: 'X-Team: a', ANTHROPIC_UNIX_SOCKET: '/tmp/s', CLAUDE_CODE_RUNNER_MODEL_SOCKET: '/tmp/r', _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: '1', PATH: '/usr/bin',
   }
   const kept = {
     ANTHROPIC_BASE_URL: 'http://127.0.0.1:9925/anthropic', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat', ANTHROPIC_API_KEY: 'sk-ant-api', ANTHROPIC_AUTH_TOKEN: 'tok',

@@ -193,6 +193,12 @@ test('classifyCodexError keys off the typed error before string matching', () =>
   const limited = classifyCodexError(Object.assign(new Error('nope'), { data: 'usageLimitExceeded' }))
   assert.equal(limited.cause, 'rate_limited')
 
+  // Codex 0.173's spend limits: not something a retry lifts, even as a 429.
+  for (const info of ['apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded']) {
+    const spend = classifyCodexError(Object.assign(new Error('429 Too Many Requests'), { codexErrorInfo: info }))
+    assert.equal(spend.cause, 'billing', info)
+  }
+
   const ctx = classifyCodexError(Object.assign(new Error('too long'), { data: 'contextWindowExceeded' }))
   assert.equal(ctx.cause, 'error')
   assert.match(ctx.message, /context window/)

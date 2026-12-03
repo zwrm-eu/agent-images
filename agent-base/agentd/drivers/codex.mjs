@@ -93,6 +93,9 @@ const TEARDOWN_TIMEOUT_MS = 10_000
 const REBUILD_READ_TIMEOUT_MS = 3_000
 const REBUILD_INJECT_TIMEOUT_MS = 5_000
 
+// How long a system error waits for the failed turn to say why.
+const SYSTEM_ERROR_REASON_MS = 1_000
+
 // The permission modes this harness can host. Exported so the server's driver
 // registry (drivers/registry.mjs) can enforce the same set at session create
 // and on the pre-seed stub — a mode accepted there and rejected here would 200
@@ -188,7 +191,9 @@ export async function createCodexDriver(s, spec, h) {
     // harness is broken" and sends them hunting in the wrong place.
     //
     // The checks mirror what codex itself enforces when it reads the file,
-    // measured against the pinned 0.166.0 with `codex login status`:
+    // measured against the pinned 0.173.0 with `codex login status` (it
+    // refuses all three as "invalid credential JSON"; the wording quoted here
+    // is 0.166.0's, which still gave the reason):
     //   - `tokens` must be an object; a bare token string is rejected with
     //     "invalid type: string, expected struct TokenData";
     //   - `id_token` is MANDATORY ("missing field `id_token`") and is parsed
@@ -349,6 +354,8 @@ export async function createCodexDriver(s, spec, h) {
   let lastAgentText = ''
   let lastUsage = null
   let turnError = null
+  // Set while a system error waits for the turn's error to name its reason.
+  let onTurnError = null
   // Codex request id -> platform permission request id, so a withdrawn
   // approval (serverRequest/resolved) can release the human waiting on it.
   const gateByCodexRequest = new Map()
@@ -414,6 +421,7 @@ export async function createCodexDriver(s, spec, h) {
     bridgeClosed = Promise.resolve(closeBridge())
     h.log(`codex session ${s.id} failed: ${err?.stack || err}`)
     const c = classifyCodexError(err)
+    failCompaction(`codex compaction failed: ${c.message}`)
     await h.syncToDisk()
     // Failing on its way out of a set-up change, it is out all the same.
     if (retiring) return retiring.resolve()
@@ -590,7 +598,7 @@ export async function createCodexDriver(s, spec, h) {
   // The model's context window, from thread/tokenUsage/updated (#1553).
   let lastContextWindow = null
   // The pinned app-server's contextCompaction item carries only an id (no
-  // counts, checked in codex-cli 0.166.0), so this yields {} today; the
+  // counts, checked in codex-cli 0.173.0), so this yields {} today; the
   // names are read defensively for a build that adds them.
   function compactionTokens(source) {
     const pick = (...keys) => {
@@ -758,7 +766,11 @@ export async function createCodexDriver(s, spec, h) {
           const doneId = params?.turn?.id ?? null
           if (doneId && doneId === compactionTurnId) {
             compactionTurnId = null
-            if (params?.turn?.status === 'failed') failCompaction(`codex compaction failed: ${params?.turn?.error?.message ?? 'turn failed'}`)
+            if (params?.turn?.status === 'failed') {
+              turnError ??= params?.turn?.error ?? null
+              onTurnError?.()
+              failCompaction(`codex compaction failed: ${params?.turn?.error?.message ?? 'turn failed'}`)
+            }
             break
           }
           if (isStaleCodexTurnCompletion(doneId, currentTurnId, turnActive)) {
@@ -767,6 +779,7 @@ export async function createCodexDriver(s, spec, h) {
           }
           const status = params?.turn?.status
           if (status === 'failed' && !turnError) turnError = params?.turn?.error ?? null
+          onTurnError?.()
           const gen = turnGen
           turnActive = false
           currentTurnId = null
@@ -795,6 +808,8 @@ export async function createCodexDriver(s, spec, h) {
           // A compaction's own failure: reported to the waiting call, not to
           // the timeline as a turn error.
           if (compacting && (!errTurnId || errTurnId === compactionTurnId)) {
+            turnError = params?.error ?? null
+            onTurnError?.()
             failCompaction(`codex compaction failed: ${params?.error?.message ?? 'error'}`)
             break
           }
@@ -803,6 +818,7 @@ export async function createCodexDriver(s, spec, h) {
             break
           }
           turnError = params?.error ?? null
+          onTurnError?.()
           const wasActive = turnActive
           const gen = turnGen
           turnActive = false
@@ -847,10 +863,22 @@ export async function createCodexDriver(s, spec, h) {
 
         case 'thread/status/changed':
           if (params?.status?.type === 'systemError') {
-            // Codex gives no reason here. The usual one is OpenAI rejecting
-            // the credential (a revoked or wrong key): say so (#1703).
-            chain(() => fail(new Error('codex reported a system error; this usually means OpenAI rejected the ' +
-              "agent's credential: check its OPENAI_API_KEY or OPENAI_CODEX_AUTH secret")))
+            // The status carries no reason. The failed turn's error does, and
+            // comes just before or just after it, so give it a moment. Without
+            // one, the usual cause is OpenAI rejecting the credential (a
+            // revoked or wrong key): say so (#1703). Waiting on the chain keeps
+            // what the error queues behind the failure.
+            const named = turnError || !(turnActive || compacting) ? null : new Promise((resolve) => {
+              const timer = setTimeout(resolve, SYSTEM_ERROR_REASON_MS)
+              onTurnError = () => { clearTimeout(timer); resolve() }
+            })
+            chain(async () => {
+              await named
+              await fail(turnError?.message
+                ? Object.assign(new Error(turnError.message), { codexErrorInfo: turnError.codexErrorInfo })
+                : new Error('codex reported a system error; this usually means OpenAI rejected the ' +
+                  "agent's credential: check its OPENAI_API_KEY or OPENAI_CODEX_AUTH secret"))
+            })
           }
           break
 
@@ -980,7 +1008,7 @@ export async function createCodexDriver(s, spec, h) {
   // KNOWN, genuinely different connector set forfeits the thread.
   //
   // Codex freezes the developer instructions too, and that one is a privacy
-  // matter (#1832). Measured on the pinned 0.166.0: thread/resume re-sends
+  // matter (#1832). Measured on the pinned 0.173.0: thread/resume re-sends
   // the developer message rebuilt from the rollout and silently ignores the
   // new developerInstructions (config.developer_instructions, thread/fork and
   // a compaction after resume all fare no better: the compaction even hands
@@ -1053,7 +1081,7 @@ export async function createCodexDriver(s, spec, h) {
   // below), then injected with the experimental thread/inject_items, which
   // records raw items into the new thread's history right after the initial
   // context thread/start wrote: the new developer message, the old turns,
-  // then the next message. Measured on the pinned 0.166.0.
+  // then the next message. Measured on the pinned 0.173.0.
   //
   // Any failure to read the old conversation starts a plain fresh thread,
   // which loses the model's context but never its privacy. Only thread/start
@@ -1091,7 +1119,7 @@ export async function createCodexDriver(s, spec, h) {
   }
 
   // The old thread's CURRENT rollout, as the app-server resolves it
-  // (thread.path, marked [UNSTABLE] in 0.166.0). A paginated thread that was
+  // (thread.path, marked [UNSTABLE] in 0.173.0). A paginated thread that was
   // reverted has several rollout files, and only the app-server's state
   // database knows which one is current, so the search under sessions/ that
   // stands in when thread/read fails accepts a single candidate only.
@@ -1374,6 +1402,7 @@ export async function createCodexDriver(s, spec, h) {
       if (compacting) throw Object.assign(new Error('a compaction is already in flight'), { status: 409 })
       const slot = pendingWithTimeout(COMPACT_TIMEOUT_MS, 'compaction timed out')
       compacting = slot
+      turnError = null
       compactInstructions = instructions || ''
       compactionTurnId = null
       // A new compaction settles any signal still owed from the last one.
@@ -1578,7 +1607,7 @@ function parseRolloutLines(text) {
 // ---- rollout reconstruction (#1832) -----------------------------------------
 //
 // codexRolloutHistory rebuilds a thread's model-visible history from its
-// rollout the way the pinned codex 0.160.0 does when it resumes the thread
+// rollout the way the pinned codex 0.173.0 does when it resumes the thread
 // (core/src/session/rollout_reconstruction.rs), and returns what a REBUILT
 // thread may carry of it: the conversation, without the instructions it ran
 // on. What codex does, mirrored:
@@ -1662,7 +1691,7 @@ const CODEX_SUMMARY_PREFIX = 'Another language model started to solve this probl
   'summary produced by the other language model, use the information in this summary to assist with your ' +
   'own analysis:'
 
-// The ResponseItem variants codex 0.166.0 keeps in history (protocol
+// The ResponseItem variants codex 0.173.0 keeps in history (protocol
 // models.rs, context_manager/history.rs is_api_message). Any other type
 // deserializes as `Other`, which codex drops.
 const HISTORY_ITEM_TYPES = new Set([

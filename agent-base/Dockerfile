@@ -89,7 +89,7 @@ RUN (apt-get update || true) && apt-get install -y --no-install-recommends bubbl
 # The driver adds no npm dependency of its own: this binary IS the SDK, so this
 # pin is the whole lockstep. Bump it deliberately, and re-run
 # `codex app-server generate-json-schema` to refresh the driver's fixture.
-RUN npm install -g @openai/codex@0.166.0 && npm cache clean --force
+RUN npm install -g @openai/codex@0.173.0 && npm cache clean --force
 
 # -- Pi coding agent (PINNED via agentd — #1062/#1063/#1347) --------------------
 # pi ships ONLY inside agentd's node_modules (agentd/package.json pins it);
@@ -178,7 +178,7 @@ ENV HOME=/home/agent
 # ones (Opus 5.5 needs >= 2.1.280, #1606; Haiku 5.5 >= 2.1.293; Fable 5.2 >= 2.1.321; the floors are
 # TestClaudeCatalogFitsPinnedCLI in state/). The `test` fails the build unless
 # the installed binary is the version asked for.
-ARG CLAUDE_CODE_VERSION=2.1.322
+ARG CLAUDE_CODE_VERSION=2.1.336
 RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}" \
     && test "$(/home/agent/.local/bin/claude --version | cut -d' ' -f1)" = "${CLAUDE_CODE_VERSION}"
 ENV PATH="/home/agent/.local/bin:${PATH}"
@@ -205,7 +205,7 @@ COPY agentd /opt/zwrm-agentd
 # the SAME layer as npm ci. NEVER use --omit=optional instead: it would drop
 # any optional platform dep a pi release brings (pi 1.0 had one, esbuild's
 # @esbuild/linux-x64 via @earendil-works/chord; pi 1.2 dropped chord, and
-# 1.5.0 has none).
+# 1.8.0 has none).
 # The test -x guards that the native claude launcher exists — this image must
 # never ship claude-less.
 RUN cd /opt/zwrm-agentd && npm ci --omit=dev \

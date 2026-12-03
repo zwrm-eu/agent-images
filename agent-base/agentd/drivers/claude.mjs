@@ -175,6 +175,7 @@ const OFF_ROUTE_ENV = new Set([
   'ANTHROPIC_UNIX_SOCKET', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_FOUNDRY_RESOURCE',
   'CLAUDE_CODE_API_BASE_URL', 'CLAUDE_CODE_CUSTOM_OAUTH_URL',
   'CLAUDE_CODE_HOST_AUTH_ENV_VAR', 'CLAUDE_CODE_HOST_CREDS_FILE',
+  'CLAUDE_CODE_RUNNER_MODEL_SOCKET',
   '_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL',
 ])
 function offRoute(name) {
@@ -399,6 +400,8 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
   // The last assistant call's usage (#1553): its input plus cache reads and
   // writes plus output is the size of the context at that call.
   let lastAssistantUsage = null
+  // The model's context window, as the last result to name one reported it.
+  let modelWindow
   // The drain re-emit waiting out its grace (#1613); a turn that starts
   // drops it, because that turn's result reports idle with the live count.
   let drainReemit = null
@@ -790,13 +793,15 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
   }
 
   // Context usage after a compaction (#1553), where no result carries it:
-  // the SDK's own accounting, one control request, best effort.
+  // the SDK's own accounting, one control request, best effort. Its maxTokens
+  // (and rawMaxTokens) is where Claude Code compacts, 400k on a 1M model since
+  // 2.1.334, so the window the last result reported is the one to show.
   async function emitContextUsage() {
     if (s.state === 'ended' || s.state === 'error') return
     try {
       const u = await q.getContextUsage()
       if (s.state === 'ended' || s.state === 'error') return
-      const payload = contextUsagePayload(u?.totalTokens, u?.maxTokens)
+      const payload = contextUsagePayload(u?.totalTokens, modelWindow ?? u?.maxTokens)
       if (payload) s.pusher.emit('context.usage', payload, { turnId: null })
     } catch (err) {
       h.log(`context usage unavailable: ${err?.message || err}`)
@@ -902,7 +907,11 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
             // reading is this turn's own: a turn that made no call reports
             // none, rather than the previous turn's size again (#2095).
             {
-              const usage = contextUsagePayload(contextTokensFromUsage(lastAssistantUsage), sessionModelWindow(msg.modelUsage))
+              const window = sessionModelWindow(msg.modelUsage)
+              // Not from a command run on another model, nor from a turn that
+              // made no call: modelUsage may then name only an earlier model.
+              if (window && lastAssistantUsage && !commandTurn?.restoreModel) modelWindow = window
+              const usage = contextUsagePayload(contextTokensFromUsage(lastAssistantUsage), window)
               lastAssistantUsage = null
               if (usage) s.pusher.emit('context.usage', usage, { turnId: null })
             }
@@ -1107,6 +1116,7 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
       if (model) {
         await q.setModel(model)
         spec.model = model
+        modelWindow = undefined
       }
     },
 

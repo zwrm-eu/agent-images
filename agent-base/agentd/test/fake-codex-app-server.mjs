@@ -2,7 +2,7 @@
 // A scripted stand-in for `codex app-server`, used by codex-driver.test.mjs.
 //
 // It speaks the same newline-delimited JSON-RPC the real binary does (verified
-// against @openai/codex 0.166.0) and replays a scenario named by
+// against @openai/codex 0.173.0) and replays a scenario named by
 // FAKE_CODEX_SCENARIO, so the driver's turn state machine, approval gate, and
 // result contract can be tested without an API key or a network.
 
@@ -27,7 +27,7 @@ const TURN_ID = 'turn-1'
 // the pinned @openai/codex — keep them in step when moving that pin.
 const KNOWN = {
   'thread/start': new Set(['allowProviderModelFallback', 'approvalPolicy', 'approvalsReviewer',
-    'baseInstructions', 'config', 'cwd', 'daybreakEnabled', 'developerInstructions', 'dynamicTools', 'environments',
+    'baseInstructions', 'config', 'cwd', 'daybreakEnabled', 'daybreakProgramPropagationEnrolled', 'developerInstructions', 'dynamicTools', 'environments',
     'ephemeral', 'experimentalRawEvents', 'historyMode', 'mockExperimentalField', 'model',
     'modelProvider', 'multiAgentMode', 'permissions', 'personality', 'projectId',
     'runtimeWorkspaceRoots', 'sandbox', 'selectedCapabilityRoots', 'serviceName', 'serviceTier',
@@ -51,7 +51,7 @@ const ENUMS = {
   approvalPolicy: new Set(['untrusted', 'on-failure', 'on-request', 'never']),
   sandbox: new Set(['read-only', 'workspace-write', 'danger-full-access']),
   // The PLATFORM ladder, which is what the driver may legitimately send. Codex
-  // itself types ReasoningEffort as an open string in 0.166 and validates it
+  // itself types ReasoningEffort as an open string in 0.173 and validates it
   // nowhere locally, so this set exists to catch the driver inventing a level,
   // not to mirror a protocol enum. ('minimal' is gone: no model in the pinned
   // lineup offers it. 'ultra' is deliberately absent — codex has it, the
@@ -243,6 +243,18 @@ async function runTurn(turnId) {
       threadId: THREAD_ID,
       turn: { id: turnId, items: [], status: 'failed', error: { message: 'stream died', codexErrorInfo: null, additionalDetails: null } },
     })
+    return
+  }
+
+  if (scenario === 'spend-limit') {
+    // A request the provider refuses for good, in codex's order: the thread's
+    // status first, then the error that names the reason.
+    const error = { message: 'Project spend limit reached', codexErrorInfo: 'projectSpendLimitExceeded', additionalDetails: null }
+    notify('thread/status/changed', { threadId: THREAD_ID, status: { type: 'systemError' } })
+    setTimeout(() => {
+      notify('error', { threadId: THREAD_ID, turnId, willRetry: false, error })
+      notify('turn/completed', { threadId: THREAD_ID, turn: { id: turnId, items: [], status: 'failed', error } })
+    }, 50)
     return
   }
 
@@ -451,7 +463,17 @@ rl.on('line', async (line) => {
       trace('thread/compact/start', msg.params)
       send({ id: msg.id, result: {} })
       await sleep(5)
-      // codex-cli 0.166.0's item is id-only (no token counts); the size
+      if (scenario === 'compact-spend-limit') {
+        notify('turn/started', { threadId: THREAD_ID, turn: { id: 'compact-turn', items: [], status: 'inProgress', error: null } })
+        notify('thread/status/changed', { threadId: THREAD_ID, status: { type: 'systemError' } })
+        await sleep(50)
+        notify('error', {
+          threadId: THREAD_ID, turnId: 'compact-turn', willRetry: false,
+          error: { message: 'Project spend limit reached', codexErrorInfo: 'projectSpendLimitExceeded', additionalDetails: null },
+        })
+        return
+      }
+      // codex-cli 0.173.0's item is id-only (no token counts); the size
       // left comes as `last` just before it (#2093).
       notify('thread/tokenUsage/updated', { threadId: THREAD_ID, turnId: null, tokenUsage: compactedUsage(12) })
       notify('item/completed', {

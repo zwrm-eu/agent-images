@@ -255,7 +255,7 @@ test('compact asks the app-server between turns and resolves on its signal; auto
   assert.equal(usage[0].turnId, null, 'session-level accounting, outside any turn')
 
   const outcome = await ctx.driver.compact({ instructions: 'recorded, not sent' })
-  assert.deepEqual(outcome, { trigger: 'manual', instructions: 'recorded, not sent' }, 'codex 0.166.0 reports no counts')
+  assert.deepEqual(outcome, { trigger: 'manual', instructions: 'recorded, not sent' }, 'codex 0.173.0 reports no counts')
   assert.equal(sentCalls(ctx.tracePath, 'thread/compact/start').length, 1)
   // The driver records the manual compaction once, outside any turn; the
   // second signal for the same compaction must not become an 'auto' one.
@@ -539,6 +539,27 @@ test('no credential and no login refuses the session with the fix (#1703)', asyn
     if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey
     if (prevTok !== undefined) process.env.OPENAI_CODEX_AUTH = prevTok
   }
+})
+
+test('a system error is reported with the reason its turn failed for', async () => {
+  const ctx = await build(newHarness({ scenario: 'spend-limit' }))
+  ctx.driver.start()
+  ctx.driver.queueMessage('go')
+  const isError = (e) => e.type === 'session.error'
+  await until(ctx.events, (ev) => ev.some(isError), 'the session error')
+  const failed = ctx.events.find(isError)
+  assert.equal(failed.payload.cause, 'billing')
+  assert.match(failed.payload.message, /spend limit/)
+  assert.doesNotMatch(failed.payload.message, /credential/)
+})
+
+test('a system error during a manual compaction names its reason and answers the call', async () => {
+  const ctx = await build(newHarness({ scenario: 'compact-spend-limit' }))
+  ctx.driver.start()
+  await assert.rejects(ctx.driver.compact({}), /spend limit/i)
+  const isError = (e) => e.type === 'session.error'
+  await until(ctx.events, (ev) => ev.some(isError), 'the session error')
+  assert.equal(ctx.events.find(isError).payload.cause, 'billing')
 })
 
 test('a set credential whose login cannot be written is reported as such, not as missing', async () => {
