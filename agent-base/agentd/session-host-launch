@@ -1,0 +1,63 @@
+#!/bin/sh
+# Starts one conversation's process on a session host, shut in (#2474):
+#   session-host-launch <uid> <cgroup directory> <its directory> <command> [args…]
+# Runs as root; the command runs as <uid> and can't become anything else. Any
+# step that fails ends this with nothing started.
+set -eu
+uid=$1 cgroup=$2 dir=$3
+shift 3
+
+# Into the cgroup first, so that everything below counts against it. When the
+# VM runs out of memory, a conversation goes before the host does.
+echo $$ > "$cgroup/cgroup.procs"
+echo 500 > /proc/self/oom_score_adj
+ulimit -n 1024
+ulimit -c 0
+
+# Namespaces of its own: a network with nothing but loopback, and its own view
+# of processes, mounts, IPC and the host's name. The command is the first
+# process of its namespace and ends with this launcher, taking everything in
+# it along. The kernel forgets that when the user changes, which is why it is
+# asked for twice (--kill-child, --pdeathsig); a process that undoes it is
+# ended through its cgroup (session-host.mjs).
+exec unshare --net --ipc --uts --mount --pid --fork --kill-child /bin/sh -c '
+set -eu
+uid=$1 dir=$2
+shift 2
+ip link set lo up
+
+# A root of its own holding what the process needs and nothing else: node, its
+# libraries and the daemon, all read-only; its own directory; a private /tmp;
+# four devices; and a /proc that shows only its own processes. There is no
+# shell in it.
+cd /run/zwrm-root
+mount -t tmpfs -o size=64k,nr_inodes=64,mode=0755,nosuid,nodev tmpfs .
+cd /run/zwrm-root
+mkdir -p usr/bin usr/lib usr/local/bin opt/zwrm-agentd proc dev tmp old ".$dir"
+ln -s usr/lib lib
+mount -o bind,ro,nosuid,nodev /usr/lib usr/lib
+if [ -d /usr/lib64 ]; then
+    mkdir usr/lib64
+    ln -s usr/lib64 lib64
+    mount -o bind,ro,nosuid,nodev /usr/lib64 usr/lib64
+fi
+for f in /usr/bin/setpriv /usr/local/bin/node; do
+    : > ".$f"
+    mount -o bind,ro,nosuid,nodev "$f" ".$f"
+done
+mount -o bind,ro,nosuid,nodev /opt/zwrm-agentd opt/zwrm-agentd
+mount --bind "$dir" ".$dir"
+mount -t tmpfs -o size=16m,nr_inodes=1k,mode=1777,nosuid,nodev,noexec tmpfs tmp
+mount -t tmpfs -o size=4k,nr_inodes=16,mode=0755,nosuid tmpfs dev
+for d in null zero random urandom; do
+    : > "dev/$d"
+    mount --bind "/dev/$d" "dev/$d"
+done
+mount -t proc -o nosuid,nodev,noexec,subset=pid proc proc
+pivot_root . old
+cd /
+/old/usr/bin/mount -o remount,ro /
+/old/usr/bin/umount -l /old
+exec /usr/bin/setpriv --reuid "$uid" --regid "$uid" --clear-groups --no-new-privs \
+    --bounding-set=-all --inh-caps=-all --pdeathsig KILL -- "$@"
+' sh "$uid" "$dir" "$@"

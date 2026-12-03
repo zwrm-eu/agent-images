@@ -64,6 +64,7 @@ import { buildRunTools } from './pi-run-tools.mjs'
 import { platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel } from './pi-provider.mjs'
+import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
 
 // pi's tool_search tool (createToolSearchExtension), by the name pi gives it;
 // pi does not export the constant.
@@ -94,12 +95,21 @@ const DEFAULT_PI_MODEL = 'qwen/qwen3-235b-instruct'
 // the request and then kill the session when construction runs (#1160 review).
 export const SUPPORTED_PERMISSION_MODES = new Set(['default', 'bypassPermissions'])
 
+// The base prompt of an agent without a computer (#2474), in place of pi's,
+// which is written for a coding agent at a terminal. The agent's own
+// instructions follow it as for any other session.
+const HOSTED_SYSTEM_PROMPT = `You are an AI agent that people talk to in a chat. You work with the tools you are given and have no computer: there are no files, no shell and no browser, so never offer to run something or to create a file. If a question needs something your tools can't do, say so.`
+
 // createPiDriver constructs the driver asynchronously (the pi SDK's session
 // creation is async, unlike claude's query()). Throws with .status for
 // client-caused failures; the caller owns not publishing a half-built session.
 export async function createPiDriver(s, spec, h) {
   const home = process.env.HOME || '/home/agent'
-  const cwd = spec.cwd || home
+  // Without a computer (#2474) the conversation lives in the control plane,
+  // and nothing of the process's own directory may reach the prompt: it
+  // differs from one process to the next.
+  const hosted = h.transcript
+  const cwd = hosted ? '/' : spec.cwd || home
   const agentDir = pathResolve(home, '.pi/agent')
 
   // The daemon launch sources zwrmd-env.sh (image ENV, since #1347) and
@@ -134,7 +144,19 @@ export async function createPiDriver(s, spec, h) {
   // round-trips what an earlier init event reported, but the daemon is the
   // last line against a tampered value pointing at an arbitrary file.
   let sessionManager
-  if (spec.resume_sdk_session_id) {
+  if (hosted) {
+    try {
+      sessionManager = SessionManager.inMemory(cwd, undefined, hosted.source())
+    } catch (err) {
+      const e = new Error(`the conversation could not be read: ${err?.message || err}`)
+      e.status = 500
+      throw e
+    }
+    hosted.source = () => {
+      const header = sessionManager.getHeader()
+      return header ? [header, ...sessionManager.getEntries()] : sessionManager.getEntries()
+    }
+  } else if (spec.resume_sdk_session_id) {
     const sessionsRoot = pathResolve(agentDir, 'sessions')
     const p = pathResolve(spec.resume_sdk_session_id)
     if (p !== sessionsRoot && !p.startsWith(sessionsRoot + '/')) {
@@ -268,7 +290,7 @@ export async function createPiDriver(s, spec, h) {
 
   // One settings manager for the loader and the session, carrying the
   // platform's compaction size (COMPACT_AT_TOKENS) on top of settings.json.
-  const settingsManager = SettingsManager.create(cwd, agentDir)
+  const settingsManager = hosted ? SettingsManager.inMemory({ enableInstallTelemetry: false, enableAnalytics: false }) : SettingsManager.create(cwd, agentDir)
   keepCompactionReserves(settingsManager, compactionReserves(agentDir))
 
   // Deferred connector tools (#2026): the bridge leaves the tools of servers
@@ -305,7 +327,9 @@ export async function createPiDriver(s, spec, h) {
     // Belt for the platform-managed skill library (#1064): settings.json's
     // skills entry (seeded by init, #1062) normally points here, but the
     // file is user-editable — managed skills must survive its loss.
-    additionalSkillPaths: [pathResolve(home, '.claude/skills')],
+    ...(hosted
+      ? { systemPrompt: HOSTED_SYSTEM_PROMPT, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true }
+      : { additionalSkillPaths: [pathResolve(home, '.claude/skills')] }),
     // A resumed session runs on this prompt, not the one it began with
     // (#1832): the session file keeps the old one, but pi merges every system
     // message into the current one unless the provider's compat sets
@@ -340,8 +364,10 @@ export async function createPiDriver(s, spec, h) {
       settingsManager,
       resourceLoader,
       ...(customTools.length > 0 ? { customTools } : {}),
+      ...(hosted ? hostedToolOptions(customTools) : {}),
     })
     session = created.session
+    if (hosted) requireOnlyTools(session.getAllTools().map((t) => t.name), customTools)
     if (created.modelFallbackMessage) h.log(`pi session ${s.id}: ${created.modelFallbackMessage}`)
     // pi registers tool_search inactive, and its session_start (where pi's
     // own MCP support switches it on) fires only from bindExtensions, which
@@ -352,8 +378,10 @@ export async function createPiDriver(s, spec, h) {
       const loaded = searchLoadedToolNames(session.sessionManager.getBranch(), TOOL_SEARCH)
         .filter((name) => deferredNames.has(name))
       const active = session.getActiveToolNames()
-      const next = [...new Set([...active, TOOL_SEARCH, ...loaded])]
-      if (next.length !== active.length) session.setActiveToolsByName(next)
+      // An allowlist (hostedToolOptions) makes everything on it active, the
+      // deferred tools too.
+      const next = [...new Set([...active.filter((name) => !deferredNames.has(name)), TOOL_SEARCH, ...loaded])]
+      if (next.length !== active.length || next.some((name) => !active.includes(name))) session.setActiveToolsByName(next)
     }
   } catch (err) {
     bridge.close()
@@ -365,8 +393,10 @@ export async function createPiDriver(s, spec, h) {
   const stats0 = session.getSessionStats()
   // Session-row cost starts at zero even when the pi session file carries
   // history (resume) — see the cost note in the header.
-  const costBaseline = stats0.cost || 0
-  s.sdkSessionId = stats0.sessionFile || ''
+  // A conversation without a computer goes on in new processes within one
+  // session row: what that row already counts is added back.
+  const costBaseline = hosted ? (s.costBaseline ??= (stats0.cost || 0) - (spec.hosted.session_cost_usd || 0)) : stats0.cost || 0
+  s.sdkSessionId = hosted ? TRANSCRIPT_HANDLE : stats0.sessionFile || ''
 
   // ---- lifecycle ------------------------------------------------------------
   let closed = false
@@ -478,6 +508,13 @@ export async function createPiDriver(s, spec, h) {
     if (usage) s.pusher.emit('context.usage', usage, { turnId: null })
   }
 
+  // What a host that dies mid-answer would lose is kept to the model call
+  // under way (#2474): the question and each finished round of tools are
+  // saved as they come, without holding the turn up.
+  function saveProgress() {
+    if (hosted) void hosted.save().catch((err) => h.log(`saving the conversation failed: ${err?.message || err}`))
+  }
+
   const unsubscribe = session.subscribe((ev) => {
     try {
       switch (ev.type) {
@@ -492,6 +529,8 @@ export async function createPiDriver(s, spec, h) {
           break
         }
         case 'message_end':
+          // pi adds the message to the conversation after telling about it.
+          if (ev.message?.role === 'user') setImmediate(saveProgress)
           if (ev.message?.role === 'assistant') {
             const payload = assistantPayload(ev.message)
             // An errored call that produced no content at all has nothing
@@ -510,6 +549,7 @@ export async function createPiDriver(s, spec, h) {
           if (Array.isArray(ev.toolResults) && ev.toolResults.length > 0) {
             s.pusher.emit('sdk.user', toolResultsPayload(ev.toolResults))
           }
+          saveProgress()
           break
         case 'agent_end': {
           if (ev.willRetry) break // the SDK retries this cycle; not a result
@@ -526,6 +566,11 @@ export async function createPiDriver(s, spec, h) {
           chain(async () => {
             if (finished) return
             if (closed || s.ending) return finish()
+            // What came after the result, such as a compaction.
+            if (hosted) await h.syncToDisk()
+            // A message taken while the result was being saved has started a
+            // run of its own by now, which reports idle itself.
+            if (!session.isIdle) return
             h.setState(s, 'idle')
           })
           break
@@ -700,4 +745,22 @@ export async function createPiDriver(s, spec, h) {
       await serial
     },
   }
+}
+
+// hostedToolOptions keeps a session without a computer (#2474) to the tools
+// it was given: pi registers nothing else, its own read, bash, edit and write
+// included. tool_search only loads definitions of those same tools.
+export function hostedToolOptions(customTools) {
+  if (customTools.length === 0) return { noTools: 'all' }
+  const names = customTools.map((t) => t.name)
+  if (customTools.some((t) => t.exposure === 'deferred')) names.push(TOOL_SEARCH)
+  return { tools: names }
+}
+
+// requireOnlyTools refuses to run a session that has a tool nobody gave it:
+// what pi registers changes with its versions, and this is the boundary.
+export function requireOnlyTools(registered, customTools) {
+  const given = new Set([...customTools.map((t) => t.name), TOOL_SEARCH])
+  const extra = registered.filter((name) => !given.has(name))
+  if (extra.length > 0) throw new Error(`the harness registered tools this session was not given: ${extra.join(', ')}`)
 }

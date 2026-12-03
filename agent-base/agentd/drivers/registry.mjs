@@ -10,20 +10,23 @@
 // as an OpenAI model id rejected by Anthropic with 404 model_not_found.
 // Deriving from one table makes an advertised-but-undispatched harness
 // impossible by construction. Adding a harness is ONE entry here.
-import { createClaudeDriver } from './claude.mjs'
-import { createPiDriver, SUPPORTED_PERMISSION_MODES as PI_MODES } from './pi.mjs'
-import { createCodexDriver, SUPPORTED_PERMISSION_MODES as CODEX_MODES } from './codex.mjs'
-import { createOpenCodeDriver, SUPPORTED_PERMISSION_MODES as OPENCODE_MODES } from './opencode.mjs'
+//
+// ZWRM_AGENTD_HARNESSES (comma-separated) keeps a process to some of them: a
+// process on a session host (#2474) runs pi only, and what it doesn't import
+// is memory every conversation would otherwise pay for. Unset is all of them.
+const wanted = process.env.ZWRM_AGENTD_HARNESSES?.split(',')
+const load = (name) => (!wanted || wanted.includes(name) ? import(`./${name}.mjs`) : null)
+const [claude, pi, codex, opencode] = await Promise.all(['claude', 'pi', 'codex', 'opencode'].map(load))
 
 // modes: the permission modes the harness can host, owned and exported by the
 // driver module itself so this table cannot disagree with what construction
 // enforces. null = every platform mode (claude, the harness that has always
 // accepted them all).
 export const DRIVERS = {
-  claude: { construct: createClaudeDriver, modes: null },
-  pi: { construct: createPiDriver, modes: PI_MODES },
-  codex: { construct: createCodexDriver, modes: CODEX_MODES },
-  opencode: { construct: createOpenCodeDriver, modes: OPENCODE_MODES },
+  ...(claude && { claude: { construct: claude.createClaudeDriver, modes: null } }),
+  ...(pi && { pi: { construct: pi.createPiDriver, modes: pi.SUPPORTED_PERMISSION_MODES } }),
+  ...(codex && { codex: { construct: codex.createCodexDriver, modes: codex.SUPPORTED_PERMISSION_MODES } }),
+  ...(opencode && { opencode: { construct: opencode.createOpenCodeDriver, modes: opencode.SUPPORTED_PERMISSION_MODES } }),
 }
 
 export const HARNESSES = new Set(Object.keys(DRIVERS))

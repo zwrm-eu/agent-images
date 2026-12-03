@@ -124,7 +124,7 @@ test('claude sessions opt in to runtime Bypass mode changes', async () => {
 
 test('session startup and callbacks use the credential broker', async () => {
   const src = await readFile(SERVER, 'utf8')
-  assert.match(src, /startSession\(withImageServers\(await broker.activate\(spec\), image, log\)\)/)
+  assert.match(src, /const active = await broker\.activate\(spec\)\n\s*s = await startSession\(HOSTED \? active : withImageServers\(active, /)
   // The pusher lives in its own module (#1631); the daemon hands it the broker,
   // and a pusher that stops for good ends its session (#1664) rather than
   // leaving turns to run where no client can see them.
@@ -262,7 +262,8 @@ test('image-declared MCP servers (#1676): advertised, and merged after broker ac
   assert.ok(capsLine.includes("'image-mcp'"), 'the image-mcp cap must be advertised')
   // The broker refuses non-platform URLs, so the image's stdio servers must
   // join the spec AFTER activate, never before.
-  assert.match(src, /withImageServers\(await broker\.activate\(spec\), image, log\)/)
+  const activate = src.indexOf('const active = await broker.activate(spec)')
+  assert.ok(activate !== -1 && activate < src.indexOf('withImageServers(active, await loadImageMCPServers('))
 })
 
 test('desktop (#1680): advertised, routed, and the upgrade path is token-gated', async () => {
@@ -344,7 +345,7 @@ test('park cancellation passes bare reasons and leaves the wording to each park 
   // The wording lives in run-tools' parkCancellation, whose tests pin the
   // sleep text byte for byte for exactly these reasons.
   assert.doesNotMatch(src, /sleep aborted|Sleep aborted/, 'server.mjs must not phrase a cancellation itself')
-  const reasons = [...src.matchAll(/cancelPendingParks\(s, '([^']*)'\)/g)].map((m) => m[1]).sort()
+  const reasons = [...new Set([...src.matchAll(/cancelPendingParks\(s, '([^']*)'\)/g)].map((m) => m[1]))].sort()
   assert.deepEqual(reasons, ['daemon shutting down', 'interrupted', 'session ended', 'session event delivery stopped'])
   const start = src.indexOf('\nfunction cancelPendingParks(')
   assert.ok(start !== -1)

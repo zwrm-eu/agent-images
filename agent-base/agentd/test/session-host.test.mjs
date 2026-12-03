@@ -1,0 +1,309 @@
+// The session host and its processes (#2474), for real but for the
+// confinement (session-host-confined.test.mjs): the supervisor starts actual
+// daemon processes running the actual pi SDK, against a stand-in platform.
+
+import { after, before, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { request } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { SessionHost, unconfined } from '../session-host.mjs'
+import { FakePlatform } from './fake-platform.mjs'
+
+const TOKEN = 'host-token'
+let platform, dir
+const hosts = []
+
+before(async () => {
+  platform = await new FakePlatform().start()
+  dir = mkdtempSync(join(tmpdir(), 'zsh-'))
+})
+after(async () => {
+  await Promise.all(hosts.map((h) => h.close()))
+  await platform.stop()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+async function startHost(config = {}, opts = {}) {
+  const host = new SessionHost({
+    token: TOKEN, platform_url: platform.url, metadata_url: platform.url, machine_id: 'host-1',
+    max_sessions: 10, spare: 1, idle_seconds: 60, wait_seconds: 60, ...config,
+  }, { dir: mkdtempSync(join(dir, 'h')), jail: unconfined(), freeMB: () => 10_000, totalMB: 4096, ...opts })
+  hosts.push(host)
+  const port = await host.listen(0, '127.0.0.1')
+  return { host, call: (method, path, body, token = TOKEN) => call(port, method, path, body, token) }
+}
+
+async function call(port, method, path, body, token) {
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  })
+  return { status: res.status, body: await res.json().catch(() => null) }
+}
+
+const say = (c, session, text) => c('POST', `/s/${session}/v1/sessions/${session}/messages`, { text })
+const texts = (body) => body.messages.filter((m) => m.role !== 'system').map((m) => `${m.role}: ${typeof m.content === 'string' ? m.content : (m.content || []).map((c) => c.text).join('')}`)
+
+test('a conversation is answered, its process ends, and the next message goes on in a new one', async () => {
+  const { host, call: c } = await startHost({ idle_seconds: 1 })
+  platform.reply = (body) => `Answer ${body.messages.filter((m) => m.role === 'user').length}.`
+
+  let r = await c('POST', '/s/s1/v1/sessions', platform.spec('s1'))
+  assert.equal(r.status, 201, JSON.stringify(r.body))
+  r = await say(c, 's1', 'First question')
+  assert.equal(r.status, 202)
+  await platform.idle('s1')
+  assert.equal(platform.of('s1', 'sdk.result')[0].payload.result, 'Answer 1.')
+  assert.equal(platform.of('s1', 'sdk.system')[0].payload.session_id, 'transcript')
+  // Saved by the time the turn is reported finished.
+  const stored = platform.transcripts.get('s1')
+  assert.match(stored.join('\n'), /First question/)
+  assert.match(stored.join('\n'), /Answer 1\./)
+
+  await platform.wait('the process to end', () => host.sessions.size === 0)
+  r = await say(c, 's1', 'Second question')
+  assert.equal(r.status, 410, 'a message to a process that is gone says so')
+  assert.equal(platform.of('s1', 'session.ended').length, 0, 'the conversation did not end with it')
+
+  const last = Math.max(...platform.events.get('s1').map((e) => e.seq))
+  const cost = platform.of('s1', 'sdk.result')[0].payload.total_cost_usd
+  assert.ok(cost > 0)
+  r = await c('POST', '/s/s1/v1/sessions', platform.spec('s1', {
+    resume_sdk_session_id: 'transcript', hosted: { continued: true, start_seq: last + 1000, session_cost_usd: cost },
+  }))
+  assert.equal(r.status, 201, JSON.stringify(r.body))
+  await say(c, 's1', 'Second question')
+  await platform.idle('s1', 2)
+  assert.deepEqual(texts(platform.completions.at(-1).body), [
+    'user: First question', 'assistant: Answer 1.', 'user: Second question',
+  ])
+  assert.equal(platform.of('s1', 'session.started').length, 1, 'a conversation that goes on starts once')
+  assert.ok(platform.events.get('s1').every((e, i, all) => i === 0 || e.seq > all[i - 1].seq))
+  const second = platform.of('s1', 'sdk.result')[1].payload.total_cost_usd
+  assert.ok(Math.abs(second - 2 * cost) < 1e-9, `the session's cost goes on from ${cost}, got ${second}`)
+})
+
+test('only the tools the session was given exist, and calls go out as that session', async () => {
+  const { call: c } = await startHost()
+  platform.reply = (body) => (body.messages.at(-1).role === 'tool' ? 'Found it.' : { tool: 'mcp__zwrm__lookup', args: { q: 'opening hours' } })
+  await c('POST', '/s/s2/v1/sessions', platform.spec('s2'))
+  await say(c, 's2', 'When is the office open?')
+  await platform.idle('s2')
+  const sent = platform.completions.filter((x) => x.session === 's2')
+  assert.deepEqual(sent[0].body.tools.map((t) => t.function.name), ['mcp__zwrm__lookup'])
+  assert.deepEqual(platform.toolCalls.filter((t) => t.session === 's2'), [{ session: 's2', name: 'lookup', arguments: { q: 'opening hours' } }])
+  assert.match(JSON.stringify(sent[1].body.messages), /looked up for s2/)
+  const system = sent[0].body.messages.find((m) => m.role === 'system').content
+  const prompt = typeof system === 'string' ? system : system.map((x) => x.text).join('')
+  assert.match(prompt, /no computer/)
+  assert.match(prompt, /about the town/)
+  assert.doesNotMatch(prompt, /coding agent|zsh-|\.pi|node_modules/, 'nothing of the process reaches the prompt')
+})
+
+test('a session without any tool has none of pi\'s own either', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'Nothing to use.'
+  await c('POST', '/s/s3/v1/sessions', platform.spec('s3', { mcp_servers: {} }))
+  await say(c, 's3', 'Read /etc/passwd')
+  await platform.idle('s3')
+  assert.equal(platform.completions.filter((x) => x.session === 's3')[0].body.tools?.length || 0, 0)
+})
+
+test('what needs a computer does not exist in a process', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'Ok.'
+  await c('POST', '/s/s4/v1/sessions', platform.spec('s4'))
+  for (const [method, path] of [['GET', '/v1/files?path=.'], ['GET', '/desktop'], ['POST', '/reclaim'], ['POST', '/v1/skills/fetch'], ['POST', '/v1/sessions/s4/shell']]) {
+    const r = await c(method, `/s/s4${path}`, method === 'POST' ? { command: 'id', pad: 'x'.repeat(500_000) } : undefined)
+    // 404 and never 410, however much of the request it left unread.
+    assert.equal(r.status, 404, `${method} ${path} ${JSON.stringify(r.body)}`)
+    assert.equal(r.body.error, 'this agent has no computer')
+  }
+})
+
+test('each process reaches its own session\'s identity and the platform, nothing else', async () => {
+  const { host, call: c } = await startHost({ spare: 2 })
+  platform.reply = () => 'Ok.'
+  await c('POST', '/s/s5/v1/sessions', platform.spec('s5'))
+  await c('POST', '/s/s6/v1/sessions', platform.spec('s6'))
+  const ask = (slot, path) => new Promise((resolve, reject) => {
+    request({ socketPath: slot.upstream, path }, (res) => {
+      let text = ''
+      res.setEncoding('utf8').on('data', (d) => { text += d }).on('end', () => resolve({ status: res.statusCode, text }))
+    }).on('error', reject).end()
+  })
+  const one = host.sessions.get('s5')
+  assert.match((await ask(one, '/identity')).text, /zwai1\.s5/)
+  // Naming another session changes nothing: the host knows whose process it is.
+  assert.equal((await ask(one, '/identity/s6')).status, 404)
+  assert.equal((await ask(one, '/agent/identity/host-1/s6')).status, 404)
+  assert.equal((await ask(one, `/platform/v1/internal/agent-sessions/s6/transcript?after=0`)).status, 401)
+  // A path that would resolve to another host stays a path on the platform.
+  assert.equal((await ask(one, '/platform//example.com/x')).status, 401)
+  const spare = await platform.wait('a spare', () => [...host.slots].find((s) => !s.session))
+  await spare.ready
+  assert.equal((await ask(spare, '/identity')).status, 403)
+  assert.ok(platform.identities.every((i) => i.session !== ''), 'nobody asked for an identity without a session')
+})
+
+test('a host that is full or draining takes no new conversation and keeps those it has', async () => {
+  const { host, call: c } = await startHost({ max_sessions: 1, idle_seconds: 1 })
+  platform.reply = () => 'Ok.'
+  assert.equal((await c('GET', '/s/s7/healthz')).status, 200)
+  assert.equal((await c('POST', '/s/s7/v1/sessions', platform.spec('s7'))).status, 201)
+  let r = await c('POST', '/s/s8/v1/sessions', platform.spec('s8'))
+  assert.equal(r.status, 503)
+  assert.match(r.body.error, /full/)
+  r = await c('POST', '/drain')
+  assert.equal(r.body.draining, true)
+  assert.equal((await say(c, 's7', 'Still there?')).status, 202)
+  await platform.idle('s7')
+  await platform.wait('the last process to end', () => host.slots.size === 0)
+  assert.match((await c('POST', '/s/s7/v1/sessions', platform.spec('s7'))).body.error, /replaced/)
+})
+
+test('the host\'s token is needed for everything', async () => {
+  const { call: c } = await startHost({ spare: 0 })
+  for (const [method, path] of [['GET', '/healthz'], ['POST', '/drain'], ['GET', '/s/x/healthz'], ['DELETE', '/s/x']]) {
+    assert.equal((await c(method, path, undefined, 'wrong')).status, 401, path)
+  }
+})
+
+test('a process that dies ends only its own conversation, and what was said is kept', async () => {
+  const { host, call: c } = await startHost({ spare: 2 })
+  let release
+  platform.reply = (_, session) => (session === 's9' ? new Promise((r) => { release = r }) : 'Fine.')
+  await c('POST', '/s/s9/v1/sessions', platform.spec('s9'))
+  await c('POST', '/s/s10/v1/sessions', platform.spec('s10'))
+  await say(c, 's9', 'A long question')
+  await platform.wait('the question to be saved', () => platform.transcripts.get('s9')?.join('').includes('A long question'))
+  host.sessions.get('s9').child.kill('SIGKILL')
+  await platform.wait('the process to be gone', () => !host.sessions.has('s9'))
+  release?.('late')
+  assert.deepEqual((await c('GET', '/healthz')).body.sessions, ['s10'])
+  await say(c, 's10', 'And you?')
+  await platform.idle('s10')
+  assert.equal((await c('GET', '/s/s9/healthz')).body.active_session, null)
+})
+
+test('a question nobody answers lapses, and the agent goes on without it', async () => {
+  const { call: c } = await startHost({ wait_seconds: 1 })
+  platform.reply = (body) => (body.messages.at(-1).role === 'tool' ? 'Then not.' : { tool: 'mcp__zwrm__lookup', args: {} })
+  await c('POST', '/s/s11/v1/sessions', platform.spec('s11', { permission_mode: 'default' }))
+  await say(c, 's11', 'Look it up')
+  await platform.wait('the question', () => platform.of('s11', 'permission.request').length === 1)
+  await platform.idle('s11')
+  assert.equal(platform.of('s11', 'permission.decision')[0].payload.behavior, 'cancel')
+  assert.equal(platform.toolCalls.filter((t) => t.session === 's11').length, 0)
+  assert.equal(platform.of('s11', 'sdk.result')[0].payload.result, 'Then not.')
+})
+
+test('a session that cannot start leaves no process behind', async () => {
+  const { host, call: c } = await startHost({ spare: 0 })
+  platform.refuse.add('s12')
+  const r = await c('POST', '/s/s12/v1/sessions', platform.spec('s12'))
+  assert.ok(r.status >= 400, String(r.status))
+  await platform.wait('the process to end', () => host.slots.size === 0)
+  const wrong = await c('POST', '/s/s13/v1/sessions', { ...platform.spec('s13'), harness: 'claude' })
+  assert.equal(wrong.status, 400)
+})
+
+// ---- what a conversation must not lose (#2475 review) -------------------------
+
+test('a message sent while the answer before it is being saved gets its own answer', async () => {
+  const { call: c } = await startHost({ idle_seconds: 1 })
+  platform.reply = async (body) => {
+    const n = body.messages.filter((m) => m.role === 'user').length
+    if (n === 2) await new Promise((r) => setTimeout(r, 2500))
+    return `Answer ${n}.`
+  }
+  await c('POST', '/s/race/v1/sessions', platform.spec('race'))
+  // The save of the first answer takes a moment; the second question arrives
+  // in it.
+  let slow = true
+  platform.transcriptDelay = (session) => (session === 'race' && slow ? 400 : 0)
+  await say(c, 'race', 'One')
+  await platform.wait('the first answer', () => platform.of('race', 'sdk.assistant').length === 1)
+  assert.equal((await say(c, 'race', 'Two')).status, 202)
+  slow = false
+  await platform.idle('race', 2)
+  assert.deepEqual(platform.of('race', 'sdk.result').map((e) => e.payload.result), ['Answer 1.', 'Answer 2.'])
+  platform.transcriptDelay = null
+})
+
+test('a save whose answer got lost is taken once and saving goes on', async () => {
+  const { host, call: c } = await startHost()
+  platform.reply = (body) => `Answer ${body.messages.filter((m) => m.role === 'user').length}.`
+  await c('POST', '/s/lossy/v1/sessions', platform.spec('lossy'))
+  let cut = 2
+  platform.saveFails = (session) => session === 'lossy' && cut-- > 0
+  await say(c, 'lossy', 'One')
+  await platform.idle('lossy')
+  await say(c, 'lossy', 'Two')
+  await platform.idle('lossy', 2)
+  platform.saveFails = null
+  const stored = platform.transcripts.get('lossy').map((e) => JSON.parse(e))
+  assert.equal(new Set(stored.map((e) => e.id)).size, stored.length, 'nothing twice')
+  assert.ok(JSON.stringify(stored).includes('Answer 2.'))
+  assert.ok(host.sessions.has('lossy'))
+})
+
+test('each question is kept from the moment it is asked', async () => {
+  const { host, call: c } = await startHost()
+  let hang = false
+  platform.reply = (body) => (hang ? new Promise(() => {}) : `Answer ${body.messages.filter((m) => m.role === 'user').length}.`)
+  await c('POST', '/s/kept/v1/sessions', platform.spec('kept'))
+  await say(c, 'kept', 'First question')
+  await platform.idle('kept')
+  hang = true
+  await say(c, 'kept', 'Second question')
+  await platform.wait('the second question to be stored', () => platform.transcripts.get('kept').some((e) => e.includes('Second question')))
+  host.kill(host.sessions.get('kept'))
+})
+
+test('a conversation nobody has written to ends too', async () => {
+  const { host, call: c } = await startHost({ idle_seconds: 1 })
+  await c('POST', '/s/silent/v1/sessions', platform.spec('silent'))
+  await platform.wait('the process to end', () => !host.sessions.has('silent'))
+})
+
+test('a conversation that is no longer here takes no more messages and ends', async () => {
+  const { host, call: c } = await startHost()
+  platform.reply = () => 'Hello.'
+  await c('POST', '/s/moved/v1/sessions', platform.spec('moved'))
+  await say(c, 'moved', 'One')
+  await platform.idle('moved')
+  platform.transcripts.set('moved', ['{"another":"process"}'])
+  await say(c, 'moved', 'Two')
+  await platform.wait('the process to end', () => !host.sessions.has('moved'), 15_000)
+  assert.deepEqual(platform.transcripts.get('moved'), ['{"another":"process"}'])
+  assert.equal((await say(c, 'moved', 'Three')).status, 410)
+})
+
+test('tools over the budget are found by searching, not declared on every call', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'Hello.'
+  const before = platform.tools
+  platform.tools = Array.from({ length: 60 }, (_, i) => ({ name: `tool_${i}`, description: 'x'.repeat(1500), inputSchema: { type: 'object', properties: {} } }))
+  await c('POST', '/s/many/v1/sessions', platform.spec('many', { mcp_servers: {
+    zwrm: { type: 'http', url: `${platform.url}/mcp/many` },
+    office: { type: 'http', url: `${platform.url}/mcp/many-office` },
+  } }))
+  await say(c, 'many', 'Hi')
+  await platform.idle('many')
+  platform.tools = before
+  const names = platform.completions.filter((x) => x.session === 'many')[0].body.tools.map((t) => t.function.name)
+  assert.ok(names.includes('tool_search'), names.slice(0, 5).join())
+  assert.ok(names.length < 120, `${names.length} tools declared`)
+})
+
+test('a second create for a conversation that is starting waits for the first', async () => {
+  const { call: c } = await startHost({ spare: 0 })
+  const spec = platform.spec('twice')
+  const [one, two] = await Promise.all([c('POST', '/s/twice/v1/sessions', spec), c('GET', '/s/twice/healthz')])
+  assert.equal(one.status, 201)
+  assert.equal(two.status, 200)
+})

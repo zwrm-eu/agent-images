@@ -32,7 +32,7 @@ import { CredentialBroker } from './credential-broker.mjs'
 import { readFileSync, createReadStream, createWriteStream } from 'node:fs'
 import { lstat, readdir, mkdir, realpath, rename, unlink, rm, writeFile, readFile } from 'node:fs/promises'
 import { pipeline } from 'node:stream/promises'
-import { Transform, Readable } from 'node:stream'
+import { Transform, Readable, finished } from 'node:stream'
 import { resolve as pathResolve, dirname } from 'node:path'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { execFile } from 'node:child_process'
@@ -71,6 +71,7 @@ import { loadImageMCPServers, withImageServers } from './image-mcp.mjs'
 import { desktopStatus, loadDesktop, relayVNC, startDesktop, writeControl } from './desktop.mjs'
 import { byteRange, UploadCounter, uploadBudget, volumeFullError } from './workspace-files.mjs'
 import { codexLoginClient } from './drivers/codex-login.mjs'
+import { hostedFetch, IdleRelease, Transcript } from './hosted.mjs'
 import {
   executeShellCommand,
   MAX_SHELL_OUTPUT_BYTES,
@@ -162,12 +163,23 @@ if (typeof config.token !== 'string' || config.token === '') {
   process.exit(1)
 }
 const PORT = Number(config.port) || DEFAULT_PORT
-const cmdline = readFileSync('/proc/cmdline', 'utf8')
+// A process on a session host (#2474): one conversation of an agent without a
+// computer. It serves its API on a Unix socket, reaches the platform through
+// another, keeps the conversation in the control plane and ends by itself.
+// Nothing that works on a computer exists in it.
+const HOSTED = config.hosted || null
+// A process on a session host is told both and sees no kernel command line.
+const cmdline = HOSTED ? '' : readFileSync('/proc/cmdline', 'utf8')
 const kernelValue = (key) => cmdline.split(/\s+/).find(v => v.startsWith(key + '='))?.slice(key.length + 1)
+const metadataURL = config.metadata_url || kernelValue('metadata_url')
 const broker = new CredentialBroker({
-  metadataURL: config.metadata_url || kernelValue('metadata_url'),
+  metadataURL,
   machineID: config.machine_id || kernelValue('machine_id'),
   platformURL: config.platform_url,
+  ...(HOSTED ? {
+    sessionOnly: true,
+    fetchImpl: hostedFetch({ socketPath: HOSTED.upstream_socket, platformURL: config.platform_url, metadataURL }),
+  } : {}),
   diagnostic: (message, recovered) => {
     log('identity renewal:', message)
     if (session && !isDone(session)) session.pusher.emit(recovered ? 'credential.recovered' : 'credential.error', { message }, { ephemeral: true })
@@ -192,6 +204,11 @@ function platformToolsTokenMatches(s, presented) {
 function tokenMatches(presented) {
   if (typeof presented !== 'string' || presented === '') return false
   return timingSafeEqual(createHash('sha256').update(presented).digest(), tokenDigest)
+}
+
+async function persist(s) {
+  if (s.transcript) await s.transcript.save()
+  else await syncToDisk()
 }
 
 // ---- session ----------------------------------------------------------------------
@@ -376,13 +393,18 @@ async function startSession(spec) {
     // When the session last went idle: a swap waiting on background work
     // lets the idle settle first (#2004, #1613).
     idleSince: 0,
+    // The conversation, for a session without a computer (#2474).
+    transcript: null,
   }
 
   // The shared machinery drivers reach back into. Passed explicitly so the
   // driver modules stay import-cycle-free and unit-testable.
   const helpers = {
     log,
-    syncToDisk,
+    // What a driver awaits before it reports something finished: the disk in
+    // an agent's VM, the control plane's copy of the conversation without one.
+    syncToDisk: () => persist(s),
+    transcript: null,
     setState,
     rotateTurn,
     isTurnDraining,
@@ -398,6 +420,7 @@ async function startSession(spec) {
     codexLogin: codexLoginClient(broker, spec),
   }
   s.helpers = helpers
+  if (HOSTED) await openHostedSession(s, spec, helpers)
 
   // Seed gate (#1136): a harness must never construct against a half-seeded
   // $HOME — construction already reads it (the pi SDK loads ~/.pi settings)
@@ -441,10 +464,34 @@ async function startSession(spec) {
   session = s
   s.state = 'idle'
   s.idleSince = Date.now()
+  // The same session going on in a new process (#2474): it started and
+  // announced itself long ago, and its clients saw that.
+  if (spec.hosted?.continued) return s
   emitStarted(s, spec)
 
   s.driver.start()
   return s
+}
+
+// openHostedSession gives a session without a computer (#2474) what a volume
+// and the VM's init give any other: the model catalog pi reads, and the
+// conversation so far. The event numbering goes on where the control plane
+// says, since the process before this one is gone with its counter.
+async function openHostedSession(s, spec, helpers) {
+  const agentDir = pathResolve(process.env.HOME, '.pi/agent')
+  await mkdir(agentDir, { recursive: true })
+  await writeFile(pathResolve(agentDir, 'models.json'), spec.hosted.pi_models, { mode: 0o600 })
+  if (Number.isSafeInteger(spec.hosted.start_seq) && spec.hosted.start_seq > 0) s.pusher.seq = spec.hosted.start_seq
+  s.transcript = new Transcript({
+    url: spec.hosted.transcript_url,
+    sessionId: s.id,
+    broker,
+    log,
+    // Nothing said from here on would be there for the next process.
+    onLost: () => void release('the conversation is no longer here'),
+  })
+  if (spec.resume_sdk_session_id) await s.transcript.load()
+  helpers.transcript = s.transcript
 }
 
 function emitStarted(s, spec) {
@@ -893,6 +940,9 @@ async function readBody(req) {
     if (size > MAX_BODY_BYTES) throw badRequest('body too large')
     chunks.push(chunk)
   }
+  // The process may have begun to end while the body arrived; nothing is
+  // taken that it won't work on.
+  if (releasing) throw Object.assign(new Error('this process is ending'), { status: 410 })
   if (size === 0) return {}
   try {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'))
@@ -902,8 +952,14 @@ async function readBody(req) {
 }
 
 function send(res, status, obj) {
-  res.writeHead(status, { 'content-type': 'application/json' })
-  res.end(JSON.stringify(obj))
+  const answer = () => {
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(obj))
+  }
+  // On a session host an answer waits for the rest of its request, which may
+  // still be on its way through the supervisor.
+  if (!HOSTED || res.req.complete || res.req.destroyed) return answer()
+  finished(res.req.resume(), answer)
 }
 
 async function handleCreate(req, res) {
@@ -924,6 +980,12 @@ async function handleCreate(req, res) {
   }
   if (spec.permission_mode && !PERMISSION_MODES.has(spec.permission_mode)) {
     throw badRequest(`invalid permission_mode ${spec.permission_mode}`)
+  }
+  if (Boolean(HOSTED) !== Boolean(spec.hosted)) {
+    throw badRequest(HOSTED ? 'this process hosts only conversations without a computer' : 'this daemon runs on an agent computer and hosts no other conversations')
+  }
+  if (HOSTED && (spec.harness !== 'pi' || typeof spec.hosted.transcript_url !== 'string' || typeof spec.hosted.pi_models !== 'string')) {
+    throw badRequest('a conversation without a computer needs the pi harness, transcript_url and pi_models')
   }
   // Empty stays claude: the control plane genuinely sends nothing for it
   // (there is no "claude" row in state.harnessFacts, so SessionHarness returns
@@ -973,8 +1035,8 @@ async function handleCreate(req, res) {
     // Image-declared servers (#1676) merge AFTER activation: the broker
     // proxies only platform URLs, and a local stdio server has no bearer.
     // Read per create: a handful of small files, and tests point ZWRM_MCP_DIR elsewhere.
-    const image = await loadImageMCPServers(process.env.ZWRM_MCP_DIR || undefined, log)
-    s = await startSession(withImageServers(await broker.activate(spec), image, log))
+    const active = await broker.activate(spec)
+    s = await startSession(HOSTED ? active : withImageServers(active, await loadImageMCPServers(process.env.ZWRM_MCP_DIR || undefined, log), log))
   } catch (err) {
     broker.deactivate(spec.session_id)
     throw err
@@ -1129,7 +1191,7 @@ async function handleShell(req, res, s) {
   // It is durable (no ephemeral flag), and the next admitted turn consumes
   // the marked prompt rendering above.
   s.pusher.emit('message.context', context.event, { turnId: null })
-  await syncToDisk()
+  await persist(s)
   send(res, 200, result)
 }
 
@@ -1266,7 +1328,7 @@ async function handleCompact(req, res, s) {
   const payload = await withControl(s, 'compact', () => s.driver.compact({ instructions }))
   log(`session ${s.id}: context compacted (${payload.pre_tokens ?? '?'} -> ${payload.post_tokens ?? '?'} tokens)`)
   // Durable before the 200, like the shell context.
-  await syncToDisk()
+  await persist(s)
   send(res, 200, payload)
 }
 
@@ -1659,7 +1721,17 @@ async function handleReclaim(res) {
   })
 }
 
+// hostedRoute: the sessions API only, without its shell. Files, the desktop,
+// skills to unpack and memory to reclaim belong to a computer.
+function hostedRoute(path) {
+  if (path === '/healthz') return true
+  return path.startsWith('/v1/sessions') && !path.endsWith('/shell')
+}
+
+let activeRequests = 0
 const server = createServer(async (req, res) => {
+  activeRequests++
+  res.once('close', () => { activeRequests-- })
   try {
     const url = new URL(req.url, 'http://localhost')
     const auth = req.headers.authorization || ''
@@ -1681,6 +1753,10 @@ const server = createServer(async (req, res) => {
     }
 
     if (!tokenMatches(token)) return send(res, 401, { error: 'unauthorized' })
+    // Nothing reaches a process on its way out: 410 is how the session host
+    // and the control plane know to start another one.
+    if (releasing) return send(res, 410, { error: 'this process is ending' })
+    if (HOSTED && !hostedRoute(url.pathname)) return send(res, 404, { error: 'this agent has no computer' })
 
     if (req.method === 'GET' && url.pathname === '/healthz') {
       return send(res, 200, {
@@ -1884,7 +1960,8 @@ server.on('upgrade', async (req, socket, head) => {
   }
 })
 
-server.listen(PORT, '0.0.0.0', () => {
+if (HOSTED) server.listen(HOSTED.socket, () => log(`zwrm-agentd ${VERSION} serving a session host`))
+else server.listen(PORT, '0.0.0.0', () => {
   // The opencode driver builds the platform-tools URL its file tools call
   // from this; exported here so the port has exactly one owner.
   process.env.ZWRM_AGENTD_PORT = String(PORT)
@@ -1896,6 +1973,62 @@ server.listen(PORT, '0.0.0.0', () => {
 // The control plane sees real trouble via session.error events and /healthz.
 process.on('unhandledRejection', (err) => log('unhandled rejection:', err?.stack || err))
 process.on('uncaughtException', (err) => log('uncaught exception:', err?.stack || err))
+
+// release ends a process on a session host with its conversation left as it
+// is (#2474): what the control plane lacks is sent first, and no event says
+// the session ended, because it didn't.
+let releasing = false
+async function release(why) {
+  if (releasing) return
+  releasing = true
+  log(`releasing the process: ${why}`)
+  const s = session
+  if (s && !isDone(s)) {
+    cancelPendingPermissions(s, 'the question was not answered in time')
+    cancelPendingParks(s, 'daemon shutting down')
+    if (s.state !== 'idle') {
+      // In the middle of an answer: it stops there, like an interrupt, and its
+      // clients see that.
+      const draining = s.pusher.startDrainingTurn('interrupted')
+      try { await s.driver.interrupt() } finally { s.pusher.finishDrainingTurn(draining) }
+    }
+    await s.transcript?.save()
+  }
+  await s?.pusher.drain(10_000)
+  process.exit(0)
+}
+
+if (HOSTED) {
+  const started = Date.now()
+  new IdleRelease({
+    idleMs: (Number(HOSTED.idle_seconds) || 60) * 1000,
+    waitMs: (Number(HOSTED.wait_seconds) || 1800) * 1000,
+    idle: () => {
+      const s = session
+      // A process nobody has used is the session host's to keep or end.
+      if (!s || creating || activeRequests > 0) return 0
+      if (isDone(s)) return s.pusher.queue.length === 0 ? s.idleSince || started : 0
+      if (s.state !== 'idle' || s.controlBusy || inputHeld(s) || s.pusher.queue.length > 0) return 0
+      if (s.transcript?.unsaved) {
+        void s.transcript.save()
+        return 0
+      }
+      return s.idleSince
+    },
+    waiting: () => {
+      const s = session
+      if (!s || isDone(s)) return 0
+      // A wait (parks) ends at its own deadline; a question only here.
+      const since = [...s.pending.values()].map((p) => p.ts)
+      return since.length > 0 ? Math.min(...since) : 0
+    },
+    expire: () => {
+      cancelPendingPermissions(session, 'nobody answered in time; carry on without it and say so')
+      resumeIfUnblocked(session)
+    },
+    release: () => void release('the conversation is idle'),
+  })
+}
 
 let shuttingDown = false
 async function shutdown(sig) {
@@ -1918,5 +2051,6 @@ async function shutdown(sig) {
   await s?.pusher.drain(5000)
   process.exit(0)
 }
-process.on('SIGTERM', () => shutdown('SIGTERM'))
-process.on('SIGINT', () => shutdown('SIGINT'))
+const onSignal = (sig) => (HOSTED ? release(sig) : shutdown(sig))
+process.on('SIGTERM', () => onSignal('SIGTERM'))
+process.on('SIGINT', () => onSignal('SIGINT'))

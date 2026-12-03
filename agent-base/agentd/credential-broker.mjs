@@ -114,7 +114,10 @@ class RenewableIdentity {
 }
 
 export class CredentialBroker {
-  constructor({ metadataURL, machineID, platformURL, fetchImpl = fetch, now = Date.now, diagnostic = () => {} }) {
+  // sessionOnly: there is no identity without a session, and no endpoint a
+  // CLI could find (#2474). A process on a session host has only its own
+  // conversation's.
+  constructor({ metadataURL, machineID, platformURL, fetchImpl = fetch, now = Date.now, diagnostic = () => {}, sessionOnly = false }) {
     this.metadataURL = new URL(metadataURL)
     this.platformURL = new URL(platformURL)
     if (!['http:', 'https:'].includes(this.metadataURL.protocol) || !['http:', 'https:'].includes(this.platformURL.protocol)) throw new Error('identity endpoints must be HTTP(S)')
@@ -122,6 +125,7 @@ export class CredentialBroker {
     this.fetch = fetchImpl
     this.now = now
     this.diagnostic = diagnostic
+    this.sessionOnly = sessionOnly
     this.sessionID = ''
     this.workspaceIdentity = new RenewableIdentity(this, '')
     this.sessionIdentity = null
@@ -133,15 +137,15 @@ export class CredentialBroker {
   async start(port = 9925) {
     // A stable endpoint lets the CLI and SSH-started harnesses find the broker.
     // Session proxies use a random port and unguessable per-session route.
-    this.server = createServer((req, res) => { void this.handle(req, res, false) })
+    this.server = this.sessionOnly ? null : createServer((req, res) => { void this.handle(req, res, false) })
     this.proxy = createServer((req, res) => { void this.handle(req, res, true) })
     const listen = (server, port) => new Promise((resolve, reject) => {
       server.once('error', reject)
       server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve() })
     })
-    await listen(this.server, port)
+    if (this.server) await listen(this.server, port)
     try { await listen(this.proxy, 0) } catch (err) { await this.close(); throw err }
-    this.url = `http://127.0.0.1:${this.server.address().port}`
+    this.url = this.server ? `http://127.0.0.1:${this.server.address().port}` : ''
     this.proxyURL = `http://127.0.0.1:${this.proxy.address().port}`
     this.timer = setInterval(() => { void this.tick() }, 15_000)
     this.timer.unref()
@@ -165,7 +169,10 @@ export class CredentialBroker {
   }
 
   async get(sessionID = this.sessionID, rejected = false) {
-    if (sessionID === '') return this.workspaceIdentity.get({ rejected })
+    if (sessionID === '') {
+      if (this.sessionOnly) throw new Error('there is no identity without a session here')
+      return this.workspaceIdentity.get({ rejected })
+    }
     if (sessionID !== this.sessionID || !this.sessionIdentity) throw new Error('credential session is no longer active')
     return this.sessionIdentity.get({ rejected })
   }
