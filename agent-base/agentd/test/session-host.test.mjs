@@ -5,10 +5,10 @@
 import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { request } from 'node:http'
+import { createServer, request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { SessionHost, unconfined } from '../session-host.mjs'
+import { SessionHost, bootedAs, unconfined } from '../session-host.mjs'
 import { FakePlatform } from './fake-platform.mjs'
 
 const TOKEN = 'host-token'
@@ -163,6 +163,32 @@ test('a host that is full or draining takes no new conversation and keeps those 
   await platform.idle('s7')
   await platform.wait('the last process to end', () => host.slots.size === 0)
   assert.match((await c('POST', '/s/s7/v1/sessions', platform.spec('s7'))).body.error, /replaced/)
+})
+
+test('a host finds its metadata service at its gateway', () => {
+  const args = 'console=ttyS0 reboot=k ip=172.16.4.2::172.16.4.1:255.255.255.252::eth0:off machine_id=m-1 overlay=vdb\n'
+  assert.deepEqual(bootedAs(args), { machineID: 'm-1', metadataURL: 'http://172.16.4.1:1338' })
+  assert.deepEqual(bootedAs('metadata_url=http://10.0.0.1:1338 ' + args), { machineID: 'm-1', metadataURL: 'http://10.0.0.1:1338' })
+  assert.throws(() => bootedAs('console=ttyS0 machine_id=m-1'), /no gateway/)
+  assert.throws(() => bootedAs('ip=172.16.4.2::172.16.4.1:255.255.255.252::eth0:off'), /no machine/)
+})
+
+test('a process cannot redirect whoever asks it', async () => {
+  const { host, call: c } = await startHost()
+  await c('POST', '/s/r1/v1/sessions', platform.spec('r1'))
+  // As if it had been taken over: something else answers on its socket.
+  const slot = host.sessions.get('r1')
+  const other = createServer((req, res) => { res.writeHead(307, { location: '/s/r2/v1/sessions/r2/messages' }); res.end() })
+  slot.socket = join(dir, 'other.sock')
+  await new Promise((r) => other.listen(slot.socket, r))
+  try {
+    const r = await say(c, 'r1', 'Anyone there?')
+    assert.equal(r.status, 502)
+    assert.match(r.body.error, /307/)
+  } finally {
+    other.closeAllConnections()
+    await new Promise((r) => other.close(r))
+  }
 })
 
 test('the host\'s token is needed for everything', async () => {

@@ -85,10 +85,12 @@ function bodyLength(req) {
   return /^\d{1,12}$/.test(length) ? Number(length) : -1
 }
 
-// relay passes an answer on. What can't be one is a 502 here.
+// relay passes an answer on. What can't be one is a 502 here, and so is a
+// redirect: the daemon never sends one, and whoever followed it with this
+// host's token could be led to another conversation.
 function relay(from, res) {
   try {
-    if (from.statusCode < 200 || from.statusCode > 599) throw new Error(`status ${from.statusCode}`)
+    if (from.statusCode < 200 || from.statusCode > 599 || (from.statusCode >= 300 && from.statusCode <= 399)) throw new Error(`status ${from.statusCode}`)
     const length = from.headers['content-length']
     res.writeHead(from.statusCode, { ...passHeaders(from.headers), ...(length === undefined ? {} : { 'content-length': length }) })
     res.flushHeaders()
@@ -653,15 +655,22 @@ function prepareVM() {
   }
 }
 
+// bootedAs is what a VM is told on its kernel command line: its machine and
+// where its metadata service is, its own gateway unless another is named.
+export function bootedAs(cmdline) {
+  const value = (key) => cmdline.split(/\s+/).find((v) => v.startsWith(key + '='))?.slice(key.length + 1)
+  const machineID = value('machine_id')
+  const gateway = value('ip')?.split(':')[2] // ip=<address>::<gateway>:<mask>::eth0:off
+  const metadataURL = value('metadata_url') || (gateway && `http://${gateway}:1338`)
+  if (!metadataURL || !machineID) throw new Error('the kernel command line names no machine or no gateway')
+  return { machineID, metadataURL }
+}
+
 // loadConfig asks the control plane, through the metadata service, what this
 // host is to do. The VM boots before the control plane has recorded it, so a
 // refusal is asked again for a while.
 async function loadConfig() {
-  const cmdline = readFileSync('/proc/cmdline', 'utf8')
-  const kernelValue = (key) => cmdline.split(/\s+/).find((v) => v.startsWith(key + '='))?.slice(key.length + 1)
-  const metadataURL = kernelValue('metadata_url')
-  const machineID = kernelValue('machine_id')
-  if (!metadataURL || !machineID) throw new Error('the kernel command line names no metadata service')
+  const { machineID, metadataURL } = bootedAs(readFileSync('/proc/cmdline', 'utf8'))
   const deadline = Date.now() + 120_000
   for (;;) {
     let why
