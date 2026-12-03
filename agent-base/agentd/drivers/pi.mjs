@@ -100,6 +100,10 @@ export const SUPPORTED_PERMISSION_MODES = new Set(['default', 'bypassPermissions
 // instructions follow it as for any other session.
 const HOSTED_SYSTEM_PROMPT = `You are an AI agent that people talk to in a chat. You work with the tools you are given and have no computer: there are no files, no shell and no browser, so never offer to run something or to create a file. If a question needs something your tools can't do, say so.`
 
+// What such a session reads its own skills and memories with (the control
+// plane's mcpserver/no_computer.go).
+const HOSTED_READS = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_memory']
+
 // createPiDriver constructs the driver asynchronously (the pi SDK's session
 // creation is async, unlike claude's query()). Throws with .status for
 // client-caused failures; the caller owns not publishing a half-built session.
@@ -225,7 +229,9 @@ export async function createPiDriver(s, spec, h) {
   // The platform tools this session has (#803, #1911): they park the turn
   // and run nothing, so no person is ever asked to approve one, in any mode.
   // tool_search (#2026) runs nothing either: it only loads tool definitions.
-  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH])
+  // Nor does reading the session's own skills and memories, which with a
+  // computer lie there as files the model has been shown.
+  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, ...(hosted ? HOSTED_READS : [])])
 
   // The gate extension is registered unconditionally and consults `mode` at
   // call time, so a mid-session mode switch applies to the next tool call —

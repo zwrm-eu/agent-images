@@ -455,7 +455,9 @@ async function startSession(spec) {
   } catch (err) {
     s.state = 'error'
     log(`session ${s.id} failed to start: ${err?.stack || err}`)
-    s.pusher.emit('session.error', { message: String(err?.message || err) })
+    // The answer to the create says it. A hosted session (#2474) only failed to
+    // go on in this process: the event would end it for good.
+    if (!HOSTED) s.pusher.emit('session.error', { message: String(err?.message || err) })
     s.pusher.drain(3000) // fire-and-forget: deliver the error, then stop
     const e = new Error(`failed to start session: ${err?.message || err}`)
     e.status = err?.status || 502

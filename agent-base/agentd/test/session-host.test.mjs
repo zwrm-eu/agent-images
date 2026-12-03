@@ -112,6 +112,38 @@ test('a session without any tool has none of pi\'s own either', async () => {
   assert.equal(platform.completions.filter((x) => x.session === 's3')[0].body.tools?.length || 0, 0)
 })
 
+test('reading its own skills and memories asks nobody, anything else does', async () => {
+  const { call: c } = await startHost()
+  platform.tools.push({ name: 'read_skill', description: 'Reads a skill', inputSchema: { type: 'object', properties: {} } })
+  platform.reply = (body) => {
+    const n = body.messages.filter((m) => m.role === 'tool').length
+    return n === 0 ? { tool: 'mcp__zwrm__read_skill' } : n === 1 ? { tool: 'mcp__zwrm__lookup', args: { q: 'x' } } : 'Done.'
+  }
+  try {
+    await c('POST', '/s/reads/v1/sessions', platform.spec('reads', { permission_mode: 'default' }))
+    await say(c, 'reads', 'Use your skill')
+    const [asked] = await platform.wait('the question', () => platform.of('reads', 'permission.request').length > 0 && platform.of('reads', 'permission.request'))
+    assert.match(JSON.stringify(asked.payload), /lookup/)
+    assert.deepEqual(platform.toolCalls.filter((t) => t.session === 'reads').map((t) => t.name), ['read_skill'])
+    await c('POST', `/s/reads/v1/sessions/reads/permissions/${asked.payload.request_id}`, { behavior: 'allow' })
+    await platform.idle('reads')
+  } finally {
+    platform.tools.pop()
+  }
+})
+
+test('a process that fails to start does not end the conversation', async () => {
+  const { host, call: c } = await startHost()
+  const r = await c('POST', '/s/restart/v1/sessions', platform.spec('restart', { model: 'test/unknown' }))
+  assert.ok(r.status >= 400, JSON.stringify(r.body))
+  await platform.wait('its process to be gone', () => !host.sessions.has('restart'))
+  assert.equal(platform.of('restart', 'session.error').length, 0)
+  platform.reply = () => 'Here.'
+  assert.equal((await c('POST', '/s/restart/v1/sessions', platform.spec('restart'))).status, 201)
+  await say(c, 'restart', 'Anyone there?')
+  await platform.idle('restart')
+})
+
 test('what needs a computer does not exist in a process', async () => {
   const { call: c } = await startHost()
   platform.reply = () => 'Ok.'
