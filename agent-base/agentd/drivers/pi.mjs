@@ -110,6 +110,10 @@ export const hostedSystemPrompt = (spec) =>
 // control plane's mcpserver/no_computer.go).
 const HOSTED_READS = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_memory', READ_FILE_TOOL]
 
+// Looks questions up on the web while a deep research runs, and is refused by
+// the control plane otherwise (its mcpserver/research.go).
+const RESEARCH_TOOL = 'mcp__zwrm__research'
+
 // createPiDriver constructs the driver asynchronously (the pi SDK's session
 // creation is async, unlike claude's query()). Throws with .status for
 // client-caused failures; the caller owns not publishing a half-built session.
@@ -237,7 +241,8 @@ export async function createPiDriver(s, spec, h) {
   // tool_search (#2026) runs nothing either: it only loads tool definitions.
   // Nor does reading the session's own skills and memories, which with a
   // computer lie there as files the model has been shown.
-  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, ...(hosted ? HOSTED_READS : [])])
+  // A deep research (#2511) was the person's own wish, so its rounds don't ask.
+  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, RESEARCH_TOOL, ...(hosted ? HOSTED_READS : [])])
 
   // The gate extension is registered unconditionally and consults `mode` at
   // call time, so a mid-session mode switch applies to the next tool call —
