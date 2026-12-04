@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import { SettingsManager, shouldCompact } from '@earendil-works/pi-coding-agent'
 
-import { COMPACT_AT_TOKENS, compactionReserves, keepCompactionReserves, providerForModel } from '../drivers/pi-provider.mjs'
+import { COMPACT_AT_TOKENS, compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from '../drivers/pi-provider.mjs'
 
 // The real shape the platform seeds (#1142): providers keyed by name, each with
 // its own model list.
@@ -153,11 +153,18 @@ const WINDOWS = JSON.stringify({
   providers: {
     'zwrm-azure_openai': {
       models: [
-        { id: 'openai/gpt-6.1-sol', contextWindow: 1_050_000 },
+        { id: 'openai/gpt-6.1-sol', contextWindow: 1_050_000, cost: { input: 2.4, tiers: [{ inputTokensAbove: 272_000, input: 4.8 }] } },
         { id: 'openai/gpt-6-luna', contextWindow: 1_050_000 },
       ],
     },
-    'zwrm-bedrock': { models: [{ id: 'anthropic/claude-opus-5-5', contextWindow: 1_000_000 }] },
+    'zwrm-bedrock': {
+      models: [
+        { id: 'anthropic/claude-opus-5-5', contextWindow: 1_000_000, cost: { input: 4.4 } },
+        { id: 'anthropic/claude-haiku-5-5', contextWindow: 1_000_000, cost: { input: 0.11, tiers: [{ inputTokensAbove: 100_000, input: 0.55 }] } },
+        { id: 'odd-tiers', contextWindow: 1_000_000, cost: { tiers: [null, {}, { inputTokensAbove: '100000' }, { inputTokensAbove: -1 }] } },
+        { id: 'tiers-no-list', contextWindow: 1_000_000, cost: { tiers: 'none' } },
+      ],
+    },
     lyceum: {
       models: [
         { id: 'z-ai/glm-5.2', contextWindow: 262_144 },
@@ -175,6 +182,7 @@ const WINDOWS = JSON.stringify({
 
 const SOL = { provider: 'zwrm-azure_openai', id: 'openai/gpt-6.1-sol', contextWindow: 1_050_000 }
 const OPUS = { provider: 'zwrm-bedrock', id: 'anthropic/claude-opus-5-5', contextWindow: 1_000_000 }
+const HAIKU = { provider: 'zwrm-bedrock', id: 'anthropic/claude-haiku-5-5', contextWindow: 1_000_000 }
 const GLM = { provider: 'lyceum', id: 'z-ai/glm-5.2', contextWindow: 262_144 }
 
 test('large-window models get a reserve that compacts them at COMPACT_AT_TOKENS', () => {
@@ -183,7 +191,27 @@ test('large-window models get a reserve that compacts them at COMPACT_AT_TOKENS'
     'zwrm-azure_openai/openai/gpt-6.1-sol': 794_000,
     'zwrm-azure_openai/openai/gpt-6-luna': 794_000,
     'zwrm-bedrock/anthropic/claude-opus-5-5': 744_000,
+    'zwrm-bedrock/anthropic/claude-haiku-5-5': 910_000,
+    'zwrm-bedrock/odd-tiers': 744_000,
+    'zwrm-bedrock/tiers-no-list': 744_000,
   })
+})
+
+// Haiku 5.5 costs five times as much once the prompt is over 100k (#2539).
+// GPT-6's step is above COMPACT_AT_TOKENS and moves nothing.
+test('a model that gets dearer early compacts below that size', () => {
+  const sm = SettingsManager.inMemory()
+  keepCompactionReserves(sm, compactionReserves('/a', reader(WINDOWS)))
+  const compacts = (model, tokens) => shouldCompact(tokens, model.contextWindow, sm.getCompactionSettings(model))
+  assert.equal(compacts(HAIKU, 90_000), false)
+  assert.equal(compacts(HAIKU, 90_001), true)
+  assert.equal(compacts(SOL, 200_000), false)
+  // Its tools are budgeted for that size too, not for the whole window.
+  const tiers = (inputTokensAbove) => ({ tiers: [{ inputTokensAbove }] })
+  assert.equal(toolBudgetWindow({ ...HAIKU, cost: tiers(100_000) }), 90_000)
+  assert.equal(toolBudgetWindow({ ...SOL, cost: tiers(272_000) }), 1_050_000)
+  assert.equal(toolBudgetWindow(OPUS), 1_000_000)
+  assert.equal(toolBudgetWindow(undefined), undefined)
 })
 
 test('an unreadable catalog leaves pi\'s own compaction alone', () => {

@@ -119,9 +119,34 @@ export const COMPACT_AT_TOKENS = 256_000
 // pi's own reserveTokens default (DEFAULT_COMPACTION_SETTINGS).
 const PI_DEFAULT_RESERVE_TOKENS = 16_384
 
+// BELOW_PRICE_STEP is how much of the prompt size where a model gets dearer
+// (its long-context price, which is for the whole request) a chat may fill
+// before it compacts. Haiku 5.5 costs five times as much above 100k tokens
+// (#2539). pi checks before each request, counting what the tools just
+// returned by an estimate, so the rest is room for that to be off.
+const BELOW_PRICE_STEP = 0.9
+
+// compactAt is the size at which a model's sessions compact: the platform's,
+// or just below an earlier price step. GPT-6's step, at 272k, is above it.
+function compactAt(m) {
+  const steps = (Array.isArray(m.cost?.tiers) ? m.cost.tiers : [])
+    .map((t) => t?.inputTokensAbove)
+    .filter((n) => Number.isSafeInteger(n) && n > 0 && n < COMPACT_AT_TOKENS)
+  return steps.length ? Math.floor(Math.min(...steps) * BELOW_PRICE_STEP) : COMPACT_AT_TOKENS
+}
+
+// toolBudgetWindow is the window a session's tool budget is a share of: the
+// model's, or the size its chats compact at where a price step sets that. Tools
+// can't be compacted, so a budget for the whole window would leave such a chat
+// little room and compact it every few steps.
+export function toolBudgetWindow(model) {
+  const at = model ? compactAt(model) : COMPACT_AT_TOKENS
+  return at < COMPACT_AT_TOKENS ? at : model?.contextWindow
+}
+
 // compactionReserves returns, for every catalog model whose window is
-// larger, the reserveTokens that makes it compact at COMPACT_AT_TOKENS: the
-// window minus that size. Smaller windows keep pi's default, which already
+// larger, the reserveTokens that makes it compact at its size (compactAt):
+// the window minus that size. Smaller windows keep pi's default, which already
 // compacts below it. The reserve only decides when pi compacts: since pi 1.4
 // a compaction's summaries are capped by the model's own output limit, not
 // by the reserve.
@@ -136,7 +161,7 @@ export function compactionReserves(agentDir, readFile = readFileSync) {
     for (const m of models) {
       const window = m?.contextWindow
       if (typeof m?.id !== 'string' || !Number.isSafeInteger(window)) continue
-      const reserve = window - COMPACT_AT_TOKENS
+      const reserve = window - compactAt(m)
       if (reserve > PI_DEFAULT_RESERVE_TOKENS) reserves[`${name}/${m.id}`] = reserve
     }
   }

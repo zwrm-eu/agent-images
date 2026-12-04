@@ -63,7 +63,7 @@ import {
 import { buildRunTools } from './pi-run-tools.mjs'
 import { platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
-import { compactionReserves, keepCompactionReserves, providerForModel } from './pi-provider.mjs'
+import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
 
 // pi's tool_search tool (createToolSearchExtension), by the name pi gives it;
@@ -355,7 +355,7 @@ export async function createPiDriver(s, spec, h) {
   // Built LAST among the fallible construction steps so an earlier throw
   // (resume jail, model resolution, loader) can't leak connected clients.
   const bridge = await buildBridgedTools(spec.mcp_servers, h.log,
-    { cwd, harness: 'pi', toolBudgetChars: toolBudgetChars(resolved.model?.contextWindow) })
+    { cwd, harness: 'pi', toolBudgetChars: toolBudgetChars(toolBudgetWindow(resolved.model)) })
   deferredTools = bridge.deferred
   const customTools = [...bridge.tools, ...buildRunTools(s, h, spec)]
 
