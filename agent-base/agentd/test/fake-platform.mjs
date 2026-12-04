@@ -22,6 +22,7 @@ export class FakePlatform {
     this.refuse = new Set() // sessions whose identity is refused
     // reply(body) -> string | { tool, args } | Promise of either
     this.reply = () => 'Hello.'
+    this.wordMs = 0 // between two words of an answer
     this.tools = [{ name: 'lookup', description: 'Looks something up', inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }]
   }
 
@@ -132,7 +133,10 @@ export class FakePlatform {
       const answer = await this.reply(body, session)
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       if (typeof answer === 'string') {
-        for (const word of answer.split(/(?<= )/)) res.write(chunk({ role: 'assistant', content: word }))
+        for (const word of answer.split(/(?<= )/)) {
+          res.write(chunk({ role: 'assistant', content: word }))
+          if (this.wordMs) await new Promise((r) => setTimeout(r, this.wordMs))
+        }
         res.write(chunk({}, 'stop'))
       } else {
         res.write(chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `call_${this.completions.length}`, type: 'function', function: { name: answer.tool, arguments: JSON.stringify(answer.args || {}) } }] }))

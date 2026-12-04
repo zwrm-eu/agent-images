@@ -31,6 +31,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
+import { availableParallelism } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { pipeline } from 'node:stream'
 import { promisify } from 'node:util'
@@ -45,7 +46,7 @@ const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'pr
 const FROM_HEADERS = /^(x-forwarded-.*|x-real-ip|forwarded)$/
 // What one conversation is planned at, and what the host itself keeps. A
 // process may use more for a while, up to its own limit.
-const PLANNED_MB = 72
+export const PLANNED_MB = 76
 const HOST_MB = 700
 // Below this much free memory the host takes no new conversation, whatever
 // its count says.
@@ -53,6 +54,13 @@ const MIN_FREE_MB = 350
 // Below this much the conversation using the most memory ends, before the
 // kernel picks one that did nothing.
 const GUARD_FREE_MB = 220
+// How long it gets to be gone before the next one ends.
+const GUARD_WAIT_MS = 2000
+// How many processes wait for a conversation, so that a new one needn't wait
+// for its start. Until they have one they get a fifth of the CPU that a process
+// with a conversation gets, their start included.
+const SPARE = 5
+const SPARE_WEIGHT = 20
 // A process's connections to the platform and to its identity.
 const MAX_CONNECTIONS = 32
 // The log lines a process may write at once and per second, and their length.
@@ -156,13 +164,13 @@ function meminfoMB(key) {
 export class SessionHost {
   // config: what the control plane answers (loadConfig). jail: how a process
   // is started and cleaned up after (confined, unconfined).
-  constructor(config, { dir = '/run/zwrm-sessions', jail, freeMB = () => meminfoMB('MemAvailable'), totalMB = meminfoMB('MemTotal') } = {}) {
+  constructor(config, { dir = '/run/zwrm-sessions', jail, freeMB = () => meminfoMB('MemAvailable'), totalMB = meminfoMB('MemTotal'), startsAtOnce = availableParallelism() } = {}) {
     this.config = config
     this.dir = dir
     this.jail = jail
     this.freeMB = freeMB
     this.max = config.max_sessions > 0 ? config.max_sessions : Math.max(1, Math.floor((totalMB - HOST_MB) / PLANNED_MB))
-    this.spare = config.spare ?? 3
+    this.spare = config.spare ?? SPARE
     this.tokenDigest = createHash('sha256').update(config.token).digest()
     this.platform = new URL(config.platform_url)
     this.metadata = new URL(config.metadata_url)
@@ -171,6 +179,11 @@ export class SessionHost {
     this.slots = new Set()
     this.draining = false
     this.startFailures = 0
+    // A start is all computing: more at once than there are CPUs would only
+    // all be ready as late as the last. The others wait in line.
+    this.startsAtOnce = startsAtOnce
+    this.starting = 0
+    this.line = []
   }
 
   // ---- processes ------------------------------------------------------------
@@ -197,6 +210,19 @@ export class SessionHost {
   }
 
   async boot(slot) {
+    if (this.starting < this.startsAtOnce) this.starting++
+    else await new Promise((resolve) => this.line.push(resolve))
+    try {
+      await this.launch(slot)
+    } finally {
+      const next = this.line.shift()
+      if (next) next()
+      else this.starting--
+    }
+  }
+
+  async launch(slot) {
+    if (slot.killed) throw new Error('ended before it started')
     await slot.jail.prepare(slot)
     mkdirSync(`${slot.dir}/home`, { mode: 0o700 })
     writeFileSync(`${slot.dir}/config.json`, JSON.stringify({
@@ -312,6 +338,9 @@ export class SessionHost {
   guard(now = Date.now()) {
     for (const slot of this.slots) if (!slot.exited && slot.session && now - slot.started > MAX_LIFETIME_MS) this.kill(slot)
     if (this.freeMB() >= GUARD_FREE_MB) return
+    // The one ended last gives its memory back first; another would end for
+    // nothing.
+    if (this.slots.has(this.guarded) && now - this.guardedAt < GUARD_WAIT_MS) return
     let most = null
     let mostBytes = 0
     for (const slot of this.slots) {
@@ -321,6 +350,8 @@ export class SessionHost {
     }
     if (!most) return
     log(`memory is short: ending ${most.session ? `session ${most.session}` : 'a spare process'}, which uses ${mostBytes >> 20} MB`)
+    this.guarded = most
+    this.guardedAt = now
     this.kill(most)
   }
 
@@ -466,6 +497,7 @@ export class SessionHost {
     // Taken before anything is awaited: a second create for the same session
     // finds it and is answered by the process.
     slot.session = id
+    slot.jail.taken(slot)
     this.sessions.set(id, slot)
     this.topUp()
     try {
@@ -536,8 +568,8 @@ export class SessionHost {
 
 // ---- starting a process -------------------------------------------------------
 
-// V8 flags and an allocator setting that take an idle process from about
-// 95 MB to about 55 MB; the work here is waiting for the network.
+// V8 flags and an allocator setting that keep an idle process at about 50 MB;
+// the work here is waiting for the network.
 const NODE_FLAGS = ['--max-semi-space-size=1', '--optimize-for-size', '--v8-pool-size=1']
 
 function processEnv(slot) {
@@ -574,6 +606,12 @@ export function confined(config) {
       if (existsSync(`${dir}/memory.swap.max`)) writeFileSync(`${dir}/memory.swap.max`, '0')
       writeFileSync(`${dir}/pids.max`, '32')
       writeFileSync(`${dir}/cpu.max`, '100000 100000')
+      if (!slot.session) writeFileSync(`${dir}/cpu.weight`, String(SPARE_WEIGHT))
+    },
+    // taken: a conversation has it now. One that isn't prepared yet will be as
+    // such.
+    taken(slot) {
+      if (existsSync(cgroup(slot))) writeFileSync(`${cgroup(slot)}/cpu.weight`, '100')
     },
     // args: what node runs, the daemon unless a test tries something else.
     start(slot, args = [...NODE_FLAGS, `--max-old-space-size=${Math.floor(memoryMB * 0.75)}`, '/opt/zwrm-agentd/server.mjs']) {
@@ -602,7 +640,7 @@ export function confined(config) {
         }
       }
       if (slot.mounted) await run('umount', ['-l', slot.dir])
-      rmdirSync(slot.dir)
+      if (existsSync(slot.dir)) rmdirSync(slot.dir)
     },
   }
 }
@@ -612,6 +650,7 @@ export function confined(config) {
 export function unconfined() {
   return {
     async prepare(slot) { mkdirSync(slot.dir, { mode: 0o700 }) },
+    taken() {},
     start: (slot) => spawn(process.execPath, [...NODE_FLAGS, new URL('./server.mjs', import.meta.url).pathname], {
       env: { ...processEnv(slot), PATH: process.env.PATH },
       stdio: ['ignore', 'pipe', 'pipe'],

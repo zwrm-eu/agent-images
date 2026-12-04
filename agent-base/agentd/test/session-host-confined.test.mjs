@@ -271,6 +271,8 @@ test('when memory runs short the largest conversation ends', { skip }, async () 
   host.freeMB = () => 100
   try {
     host.guard()
+    // Looked at again before its memory is back, it ends no other.
+    host.guard()
     await slot.gone
   } finally {
     host.freeMB = () => 10_000

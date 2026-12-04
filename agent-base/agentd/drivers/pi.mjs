@@ -31,6 +31,8 @@
 import { randomUUID } from 'node:crypto'
 import { contextTokensFromUsage, contextUsagePayload } from '../event-payloads.mjs'
 import { resolve as pathResolve } from 'node:path'
+// What pi's own CLI runs, and not the package's main entry: that is some 1,700
+// files, which take twice the CPU to start and 15 MB more to keep.
 import {
   createAgentSession,
   createToolSearchExtension,
@@ -39,7 +41,7 @@ import {
   SessionManager,
   SettingsManager,
   resolveCliModel,
-} from '@earendil-works/pi-coding-agent'
+} from '../node_modules/@earendil-works/pi-coding-agent/dist/bundle/index.js'
 import {
   assistantPayload,
   classifyPiError,

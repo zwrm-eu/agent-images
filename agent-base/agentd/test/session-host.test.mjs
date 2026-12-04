@@ -303,6 +303,30 @@ test('a session that cannot start leaves no process behind', async () => {
   assert.equal(wrong.status, 400)
 })
 
+test('processes start one after another when there is no CPU for more', async () => {
+  const jail = unconfined()
+  const order = []
+  let starting = 0
+  let most = 0
+  const { host, call: c } = await startHost({ spare: 0 }, { startsAtOnce: 1, jail: {
+    ...jail,
+    start(slot) {
+      order.push(slot.session)
+      most = Math.max(most, ++starting)
+      slot.ready.catch(() => {}).then(() => starting--)
+      return jail.start(slot)
+    },
+  } })
+  const created = ['l1', 'l2', 'l3', 'l4'].map((s) => c('POST', `/s/${s}/v1/sessions`, platform.spec(s)))
+  await platform.wait('all of them to be there', () => host.sessions.size === 4)
+  // One that isn't wanted any more leaves the line without having started.
+  assert.deepEqual((await c('DELETE', '/s/l3/')).body, { ended: true })
+  assert.deepEqual((await Promise.all(created)).map((r) => r.status), [201, 201, 503, 201])
+  assert.deepEqual(order, ['l1', 'l2', 'l4'])
+  assert.equal(most, 1)
+  assert.equal(host.starting, 0)
+})
+
 // ---- what a conversation must not lose (#2475 review) -------------------------
 
 test('a message sent while the answer before it is being saved gets its own answer', async () => {
