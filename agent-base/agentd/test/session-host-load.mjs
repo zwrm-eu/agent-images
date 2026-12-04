@@ -204,7 +204,8 @@ async function main() {
   console.log(report.join('\n'))
 
   if (average > PLANNED_MB) throw new Error(`a conversation needs ${Math.round(average)} MB, and the host plans with ${PLANNED_MB}`)
-  // Far above what is measured: this is for a change that makes it much
-  // slower, not for a busy machine.
-  if (of(firsts, 0.95) > 3000) throw new Error('a new conversation waits too long')
+  // The median, about 0.3 s on most of CI's machines and 0.5 s on a slow one.
+  // The slowest vary too much to judge: where a start takes as long as the next
+  // one is away, the last ones wait for each other, 10 s and more.
+  if (of(firsts, 0.5) > 1000) throw new Error('a new conversation waits too long')
 }
