@@ -1066,6 +1066,7 @@ async function handleMessage(req, res, s) {
       attributed,
       speaker: attributed ? author : null,
       platform,
+      stored: Boolean(HOSTED),
     })
   } catch (err) {
     throw badRequest(err.message)

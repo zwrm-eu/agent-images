@@ -64,6 +64,7 @@ import { buildRunTools } from './pi-run-tools.mjs'
 import { platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
+import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
 import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
 
 // pi's tool_search tool (createToolSearchExtension), by the name pi gives it;
@@ -98,12 +99,14 @@ export const SUPPORTED_PERMISSION_MODES = new Set(['default', 'bypassPermissions
 // The base prompt of an agent without a computer (#2474), in place of pi's,
 // which is written for a coding agent at a terminal. The agent's own
 // instructions follow it as for any other session.
-const hostedSystemPrompt = (spec) =>
-  `You are an AI agent${spec.interactive ? ' that people talk to in a chat' : ''}. You work with the tools you are given and have no computer: there are no files, no shell and no browser, so never offer to run something or to create a file. If a question needs something your tools can't do, say so.`
+export const hostedSystemPrompt = (spec) =>
+  `You are an AI agent${spec.interactive ? ' that people talk to in a chat' : ''}. You work with the tools you are given and have no computer: there are no files${spec.hosted?.files ? ' but those of this chat' : ''}, no shell and no browser, so never offer to run something or to create a file${spec.hosted?.files ? ' your tools can\'t make' : ''}. ` +
+  (spec.hosted?.files ? `The files people attach, and images you make, are kept with this chat: read them with ${READ_FILE_TOOL}. ` : '') +
+  'If a question needs something your tools can\'t do, say so.'
 
-// What such a session reads its own skills and memories with (the control
-// plane's mcpserver/no_computer.go).
-const HOSTED_READS = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_memory']
+// What such a session reads its own skills, memories and files with (the
+// control plane's mcpserver/no_computer.go).
+const HOSTED_READS = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_memory', READ_FILE_TOOL]
 
 // createPiDriver constructs the driver asynchronously (the pi SDK's session
 // creation is async, unlike claude's query()). Throws with .status for
@@ -327,6 +330,14 @@ export async function createPiDriver(s, spec, h) {
     },
   }
 
+  // pi hands the handler a copy of the conversation before each model call.
+  const imageLimitExtension = {
+    name: 'zwrm-image-limit',
+    factory: (pi) => {
+      pi.on('context', (ev) => (keepNewestImages(ev.messages) ? { messages: ev.messages } : undefined))
+    },
+  }
+
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -342,7 +353,7 @@ export async function createPiDriver(s, spec, h) {
     // message into the current one unless the provider's compat sets
     // supportsMidConvoSystemMessages, which build/pi_models.go never does.
     ...(spec.append_system_prompt ? { appendSystemPrompt: [spec.append_system_prompt] } : {}),
-    extensionFactories: [gateExtension, createToolSearchExtension(), toolLoadingExtension],
+    extensionFactories: [gateExtension, createToolSearchExtension(), toolLoadingExtension, ...(hosted ? [imageLimitExtension] : [])],
   })
   await resourceLoader.reload()
 

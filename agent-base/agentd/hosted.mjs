@@ -13,7 +13,7 @@
 import { request, Agent } from 'node:http'
 import { Readable } from 'node:stream'
 
-import { entryWithoutScreens } from './event-bounds.mjs'
+import { entryToKeep } from './event-bounds.mjs'
 
 // The resume handle of every conversation kept in the control plane. The
 // control plane stores and returns it like any other harness's handle; which
@@ -125,7 +125,7 @@ export class Transcript {
       const batch = []
       let bytes = 0
       for (let i = this.saved; i < all.length; i++) {
-        const json = JSON.stringify(entryWithoutScreens(all[i]))
+        const json = JSON.stringify(entryToKeep(all[i]))
         // As it is in the request, a string within JSON.
         const size = Buffer.byteLength(JSON.stringify(json)) + 1
         if (batch.length > 0 && bytes + size > this.batchBytes) break

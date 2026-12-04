@@ -148,7 +148,9 @@ export function prepareMessage(text, requestedAttachments, options = {}) {
     `- ${JSON.stringify(attachment.path)} (${attachment.mime_type}, ${attachment.size} bytes)`).join('\n')
   return {
     prompt: `${lead}${body}${body ? '\n\n' : ''}${ATTACHED_CONTEXT_MARKER}\n` +
-      'The user attached these validated files from the current workspace. Read them with your file tools before relying on their contents:\n' +
+      (options.stored
+        ? 'The user attached these files to the chat. Read them with read_file before relying on their contents:\n'
+        : 'The user attached these validated files from the current workspace. Read them with your file tools before relying on their contents:\n') +
       `${references}\n${ATTACHED_CONTEXT_END}`,
     text: visibleText,
     attachments,

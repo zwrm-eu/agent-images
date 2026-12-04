@@ -132,6 +132,40 @@ test('reading its own skills and memories asks nobody, anything else does', asyn
   }
 })
 
+test('an attached picture is looked at with read_file, shown to the model and not kept twice', async () => {
+  const { host, call: c } = await startHost({ idle_seconds: 1 })
+  const picture = 'iVBORw0KGgoPICTURE'
+  platform.tools.push({ name: 'read_file', description: 'Reads a file', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } })
+  platform.toolResult = () => [{ type: 'image', data: picture, mimeType: 'image/png' }, { type: 'text', text: 'plan.png, 10 × 10 pixels' }]
+  platform.reply = (body) => (body.messages.some((m) => m.role === 'tool') ? 'A plan of the town.' : { tool: 'mcp__zwrm__read_file', args: { path: 'plan.png' } })
+  const models = JSON.parse(platform.spec('pic').hosted.pi_models)
+  models.providers.zwrm.models[0].input = ['text', 'image']
+  const hosted = { files: true, pi_models: JSON.stringify(models) }
+  try {
+    const r = await c('POST', '/s/pic/v1/sessions', platform.spec('pic', { permission_mode: 'default', hosted }))
+    assert.equal(r.status, 201, JSON.stringify(r.body))
+    await c('POST', '/s/pic/v1/sessions/pic/messages', { text: 'What is this?', attachments: [{ path: 'a/plan.png', mime_type: 'image/png', size: 10 }] })
+    await platform.idle('pic')
+    assert.equal(platform.of('pic', 'permission.request').length, 0, 'reading the chat\'s own file asks nobody')
+    const sent = () => platform.completions.filter((x) => x.session === 'pic').map((x) => JSON.stringify(x.body.messages))
+    assert.match(sent()[0], /those of this chat/)
+    assert.match(sent()[0], /Read them with read_file/)
+    assert.ok(sent()[1].includes(`data:image/png;base64,${picture}`), 'the model sees it')
+    const stored = platform.transcripts.get('pic').join('\n')
+    assert.ok(!stored.includes(picture) && stored.includes('read the file again'), stored)
+
+    await platform.wait('the process to end', () => host.sessions.size === 0)
+    const last = Math.max(...platform.events.get('pic').map((e) => e.seq))
+    await c('POST', '/s/pic/v1/sessions', platform.spec('pic', { resume_sdk_session_id: 'transcript', hosted: { ...hosted, continued: true, start_seq: last + 1000 } }))
+    await say(c, 'pic', 'And the date?')
+    await platform.idle('pic', 2)
+    assert.ok(!sent().at(-1).includes(picture) && sent().at(-1).includes('read the file again'))
+  } finally {
+    platform.tools.pop()
+    platform.toolResult = undefined
+  }
+})
+
 test('a process that fails to start does not end the conversation', async () => {
   const { host, call: c } = await startHost()
   const r = await c('POST', '/s/restart/v1/sessions', platform.spec('restart', { model: 'test/unknown' }))

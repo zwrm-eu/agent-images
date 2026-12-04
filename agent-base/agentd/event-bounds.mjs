@@ -135,13 +135,48 @@ export class DeviceScreens {
   }
 }
 
-// entryWithoutScreens is the same for a conversation kept in the control plane
-// (#2474), whose entries are pi's own: the result of a device tool is saved
-// without its image. Returns entry itself unless it is one.
-export function entryWithoutScreens(entry) {
+// What read_file showed of one of the chat's own files isn't kept a second time.
+export const READ_FILE_TOOL = 'mcp__zwrm__read_file'
+export const FILE_IMAGE_PLACEHOLDER = '[A picture from this file. It is not kept here: read the file again to look at it.]'
+
+// entryToKeep is an entry of a conversation kept in the control plane (#2474),
+// whose entries are pi's own, as it is saved: the result of a device tool
+// without its image, and one of read_file too. Returns entry itself unless it
+// is one of those.
+export function entryToKeep(entry) {
   const m = entry?.type === 'message' ? entry.message : null
-  if (m?.role !== 'toolResult' || typeof m.toolName !== 'string' || !m.toolName.startsWith('mcp__device__')) return entry
-  return rewrite(entry, { object: dropScreenNode })
+  if (m?.role !== 'toolResult' || typeof m.toolName !== 'string') return entry
+  const placeholder = m.toolName.startsWith('mcp__device__') ? DEVICE_SCREEN_PLACEHOLDER
+    : m.toolName === READ_FILE_TOOL ? FILE_IMAGE_PLACEHOLDER : ''
+  if (!placeholder) return entry
+  return rewrite(entry, { object: (obj) => (obj.type === 'image' ? { type: 'text', text: placeholder } : obj) })
+}
+
+// How much of a request the images of a conversation take, as base64: every
+// model call sends them all again, and the gateway takes 8 MiB in one.
+export const MAX_CONTEXT_IMAGE_BYTES = 5 << 20
+export const EARLIER_IMAGE_PLACEHOLDER = '[A picture that is not shown now. If it is a file of this chat, read it again to look at it.]'
+
+// keepNewestImages leaves the newest images in messages, as many as maxBytes
+// takes, and text in place of the others. It edits messages, which must be the
+// caller's own, and reports whether it changed any.
+export function keepNewestImages(messages, maxBytes = MAX_CONTEXT_IMAGE_BYTES) {
+  let left = maxBytes
+  let changed = false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const content = messages[i]?.content
+    if (!Array.isArray(content)) continue
+    for (let j = content.length - 1; j >= 0; j--) {
+      if (content[j]?.type !== 'image') continue
+      left -= typeof content[j].data === 'string' ? content[j].data.length : 0
+      if (left >= 0) continue
+      // Nothing older than the first left out is shown either.
+      left = -1
+      content[j] = { type: 'text', text: EARLIER_IMAGE_PLACEHOLDER }
+      changed = true
+    }
+  }
+  return changed
 }
 
 // The marker item is an object with a type, so code walking content blocks

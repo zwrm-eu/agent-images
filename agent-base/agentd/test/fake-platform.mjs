@@ -122,7 +122,8 @@ export class FakePlatform {
       if (body.method === 'tools/list') return json(200, { jsonrpc: '2.0', id: body.id, result: { tools: this.tools } })
       if (body.method === 'tools/call') {
         this.toolCalls.push({ session, ...body.params })
-        return json(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: `looked up for ${session}` }] } })
+        const content = this.toolResult?.(body.params, session) || [{ type: 'text', text: `looked up for ${session}` }]
+        return json(200, { jsonrpc: '2.0', id: body.id, result: { content } })
       }
       return res.writeHead(202).end()
     }

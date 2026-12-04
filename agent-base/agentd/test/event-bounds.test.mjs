@@ -9,7 +9,10 @@ import assert from 'node:assert/strict'
 import {
   boundEventPayload,
   DeviceScreens,
-  entryWithoutScreens,
+  EARLIER_IMAGE_PLACEHOLDER,
+  FILE_IMAGE_PLACEHOLDER,
+  entryToKeep,
+  keepNewestImages,
   DEVICE_SCREEN_PLACEHOLDER,
   jsonBytes,
   rejectedEventStub,
@@ -290,7 +293,7 @@ test('a device tool result loses its image, and the same call only', () => {
 })
 
 // The same for a conversation kept in the control plane (#2474).
-test("pi's own entry of a device tool result loses its image", () => {
+test("pi's own entry of a device tool result, or of a file it looked at, loses its image", () => {
   const image = { type: 'image', data: 'iVBORw0K', mimeType: 'image/png' }
   const text = { type: 'text', text: 'The window, 800×600 pixels' }
   const entry = (toolName) => ({
@@ -298,13 +301,37 @@ test("pi's own entry of a device tool result loses its image", () => {
     message: { role: 'toolResult', toolCallId: 'c', toolName, content: [image, text], details: { content: [image] } },
   })
   const other = entry('mcp__chrome__screenshot')
-  assert.equal(entryWithoutScreens(other), other, 'another tool keeps its image')
+  assert.equal(entryToKeep(other), other, 'another tool keeps its image')
 
   const device = entry('mcp__device__screenshot_window')
-  const out = entryWithoutScreens(device)
+  const out = entryToKeep(device)
   const placeholder = { type: 'text', text: DEVICE_SCREEN_PLACEHOLDER }
   assert.deepEqual(out, { ...device, message: { ...device.message, content: [placeholder, text], details: { content: [placeholder] } } })
   assert.ok(JSON.stringify(device).includes('iVBORw0K'), 'the model still has it')
 
-  for (const e of [null, { type: 'session' }, { type: 'message', message: { role: 'user', content: [image] } }]) assert.equal(entryWithoutScreens(e), e)
+  const file = entryToKeep(entry('mcp__zwrm__read_file'))
+  assert.deepEqual(file.message.content, [{ type: 'text', text: FILE_IMAGE_PLACEHOLDER }, text])
+
+  for (const e of [null, { type: 'session' }, { type: 'message', message: { role: 'user', content: [image] } }]) assert.equal(entryToKeep(e), e)
+})
+
+test('a request carries the newest images its size allows, and says where one was', () => {
+  const image = (data) => ({ type: 'image', data, mimeType: 'image/png' })
+  const gone = { type: 'text', text: EARLIER_IMAGE_PLACEHOLDER }
+  const messages = () => [
+    { role: 'toolResult', content: [image('a'), { type: 'text', text: 'one' }] },
+    { role: 'user', content: 'plain text' },
+    { role: 'toolResult', content: [image('bb'.repeat(3)), image('cc')] },
+    { role: 'toolResult', content: [image('ddd')] },
+  ]
+  const all = messages()
+  assert.equal(keepNewestImages(all, 12), false)
+  assert.deepEqual(all, messages())
+
+  const some = messages()
+  assert.equal(keepNewestImages(some, 6), true)
+  // The small one before the first left out goes too: pictures leave in order.
+  assert.deepEqual(some.map((m) => m.content), [
+    [gone, { type: 'text', text: 'one' }], 'plain text', [gone, image('cc')], [image('ddd')],
+  ])
 })

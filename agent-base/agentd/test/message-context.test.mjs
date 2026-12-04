@@ -11,6 +11,13 @@ test('prepareMessage adds validated workspace references without file contents',
   assert.match(result.prompt, new RegExp(ATTACHED_CONTEXT_MARKER))
   assert.match(result.prompt, /src\/app\.ts/)
   assert.equal(result.attachments[0].path, 'src/app.ts')
+  assert.match(result.prompt, /with your file tools/)
+})
+
+test('without a computer attached files are read with read_file', () => {
+  const { prompt } = prepareMessage('Review this', [{ path: 'a/b.pdf', mime_type: 'application/pdf', size: 42 }], { stored: true })
+  assert.match(prompt, /Read them with read_file/)
+  assert.doesNotMatch(prompt, /workspace|file tools/)
 })
 
 test('prepareMessage keeps attachment-only turns free of synthetic user prose and rejects traversal', () => {
