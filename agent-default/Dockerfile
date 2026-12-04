@@ -38,6 +38,11 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 # pptx skill's icons, Carlito/Caladea/URW base35 so the fonts the pptx skill
 # calls safe (Calibri, Cambria, Bookman, Century Schoolbook) render at their
 # real widths in its LibreOffice QA, pyyaml for skill-creator's validator).
+# python3-uno is LibreOffice's bridge for zwrm's own odf skill (#2519), which
+# edits .odt/.ods/.odp in place with it: it belongs to Ubuntu's Python 3.10,
+# not to the python3 above. odfpy creates and reads such files. German text
+# recognition, ffmpeg (with ffprobe) for audio and video, pillow-heif for
+# photos from iPhones, matplotlib and pandas for charts and tables.
 # Since the 2026-11 pin the docx and pptx skills say
 # their JS packages are preinstalled and require() them straight away, so
 # NODE_PATH points plain require() at the global modules.
@@ -49,6 +54,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     qpdf \
     pandoc \
     tesseract-ocr \
+    tesseract-ocr-deu \
+    python3-uno \
+    ffmpeg \
     fonts-liberation \
     fonts-dejavu-core \
     fonts-crosextra-carlito \
@@ -58,7 +66,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN python3 -m pip install --no-cache-dir \
     openpyxl python-docx python-pptx pypdf pdfplumber reportlab \
-    pdf2image pytesseract Pillow lxml defusedxml pyyaml "markitdown[docx,pptx,xlsx,pdf]"
+    pdf2image pytesseract Pillow lxml defusedxml pyyaml "markitdown[docx,pptx,xlsx,pdf]" \
+    odfpy matplotlib pandas pillow-heif
 
 RUN npm install -g docx pptxgenjs react-icons react react-dom sharp && npm cache clean --force
 ENV NODE_PATH=/usr/local/lib/node_modules
