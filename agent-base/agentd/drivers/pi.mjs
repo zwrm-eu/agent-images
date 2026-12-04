@@ -98,7 +98,8 @@ export const SUPPORTED_PERMISSION_MODES = new Set(['default', 'bypassPermissions
 // The base prompt of an agent without a computer (#2474), in place of pi's,
 // which is written for a coding agent at a terminal. The agent's own
 // instructions follow it as for any other session.
-const HOSTED_SYSTEM_PROMPT = `You are an AI agent that people talk to in a chat. You work with the tools you are given and have no computer: there are no files, no shell and no browser, so never offer to run something or to create a file. If a question needs something your tools can't do, say so.`
+const hostedSystemPrompt = (spec) =>
+  `You are an AI agent${spec.interactive ? ' that people talk to in a chat' : ''}. You work with the tools you are given and have no computer: there are no files, no shell and no browser, so never offer to run something or to create a file. If a question needs something your tools can't do, say so.`
 
 // What such a session reads its own skills and memories with (the control
 // plane's mcpserver/no_computer.go).
@@ -334,7 +335,7 @@ export async function createPiDriver(s, spec, h) {
     // skills entry (seeded by init, #1062) normally points here, but the
     // file is user-editable — managed skills must survive its loss.
     ...(hosted
-      ? { systemPrompt: HOSTED_SYSTEM_PROMPT, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true }
+      ? { systemPrompt: hostedSystemPrompt(spec), noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true }
       : { additionalSkillPaths: [pathResolve(home, '.claude/skills')] }),
     // A resumed session runs on this prompt, not the one it began with
     // (#1832): the session file keeps the old one, but pi merges every system

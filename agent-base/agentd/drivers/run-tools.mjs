@@ -23,11 +23,12 @@ export const WAIT_FOR_TASK = 'wait_for_task'
 // (spec.interactive) never does, since a person is on the stream and a
 // sleep would park the VM mid-conversation. Either gets wait_for_task when
 // the control plane set spec.task_waits (#1911): it may delegate, and its
-// turns may wait for a task's result. prefix renders the harness's own name
-// for each (claude, and codex's canonical names: 'mcp__platform__').
+// turns may wait for a task's result. Without a computer (#2474) there is no
+// VM to put to sleep. prefix renders the harness's own name for each (claude,
+// and codex's canonical names: 'mcp__platform__').
 export function platformToolNames(spec, prefix = '') {
   const names = []
-  if (!spec?.interactive) names.push(SLEEP, SLEEP_UNTIL)
+  if (!spec?.interactive && !spec?.hosted) names.push(SLEEP, SLEEP_UNTIL)
   if (spec?.task_waits === true) names.push(WAIT_FOR_TASK)
   return names.map((n) => prefix + n)
 }

@@ -185,6 +185,8 @@ test('the spec gate: runs get the sleep tools, task_waits adds wait_for_task, ch
   assert.deepEqual(platformToolNames(RUN_TASKS), ['sleep', 'sleep_until', 'wait_for_task'])
   assert.deepEqual(platformToolNames(CHAT), [])
   assert.deepEqual(platformToolNames(CHAT_TASKS), ['wait_for_task'])
+  // Without a computer there is no VM to put to sleep (#2474).
+  assert.deepEqual(platformToolNames({ ...RUN, hosted: {} }), [])
   // Absent means a run without task_waits: the pre-#1911 shape.
   assert.deepEqual(platformToolNames(undefined), ['sleep', 'sleep_until'])
   // Only a real true opens it.
