@@ -10,6 +10,12 @@ const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-au
 
 const EXPIRY_MARGIN_MS = 30_000
 
+// A connector's server on the platform's gateway (/v1/mcp/{org}/{server}),
+// whose REST face scripts reach through ZWRM_CONNECTORS_URL (see activate).
+// The session's own tools and the device server are not gateway servers and
+// have no REST face.
+const GATEWAY_SERVER = /^\/v1\/mcp\/[^/]+\/[^/]+$/
+
 // A harness's own requests to its vendor, carried through the platform when
 // the workspace's organization hides personal data from model providers
 // (#2169). The harness is pointed at the broker instead of at its vendor
@@ -130,6 +136,8 @@ export class CredentialBroker {
     this.workspaceIdentity = new RenewableIdentity(this, '')
     this.sessionIdentity = null
     this.routes = new Map()
+    this.connectors = new Map()
+    this.connectorsRoot = ''
     this.lastCheck = now()
     this.closed = false
   }
@@ -183,9 +191,12 @@ export class CredentialBroker {
     this.sessionID = spec.session_id
     this.sessionIdentity = new RenewableIdentity(this, this.sessionID)
     this.routes.clear()
+    this.connectors.clear()
+    this.connectorsRoot = ''
     await this.get()
     const root = '/' + randomUUID()
     const servers = {}
+    const connectors = new Map()
     for (const [name, cfg] of Object.entries(spec.mcp_servers || {})) {
       const target = new URL(cfg.url)
       if (target.origin !== this.platformURL.origin || target.username || target.password) throw new Error('connector URL is outside the platform')
@@ -193,10 +204,46 @@ export class CredentialBroker {
       this.routes.set(route, { url: target, sessionID: this.sessionID })
       servers[name] = { ...cfg, url: this.proxyURL + route }
       delete servers[name].headers
+      if (GATEWAY_SERVER.test(target.pathname) && !target.search) connectors.set(name, target)
     }
     const gateway = `${root}/gateway`
     this.routes.set(gateway + '/chat/completions', { url: new URL('/v1/openai/chat/completions', this.platformURL), sessionID: this.sessionID })
-    return { ...spec, mcp_servers: servers, gateway_url: this.proxyURL + gateway, env: { ...spec.env, ZWRM_GATEWAY_TOKEN: 'broker' } }
+    // Scripts the session runs call its connectors through the gateway's
+    // REST face (`zwrm connectors call`), as the session: the same identity,
+    // sign-ins, tool rules and audit as the harness's own calls. The address
+    // goes into the session's environment: the harness and what it runs, and
+    // the chat's shell commands, inherit it; a terminal or SSH login has
+    // none. It stops working when the session ends. Its root is its own, so
+    // whoever reads it learns nothing of the session's other routes.
+    this.connectors = connectors
+    this.connectorsRoot = `/${randomUUID()}/connectors`
+    const env = { ...spec.env, ZWRM_GATEWAY_TOKEN: 'broker', ZWRM_CONNECTORS_URL: this.proxyURL + this.connectorsRoot }
+    return { ...spec, mcp_servers: servers, gateway_url: this.proxyURL + gateway, env }
+  }
+
+  // The route under ZWRM_CONNECTORS_URL a script asked for: the list of the
+  // session's connectors (GET /), a connector's OpenAPI description
+  // (GET /{name}/openapi.json) or one of its tools (POST /{name}/tools/{tool},
+  // ?envelope=full for the raw MCP result).
+  // Anything else is null.
+  connectorRoute(rest, method) {
+    if (rest === '' || rest === '/') return method === 'GET' ? { list: true } : null
+    const parts = rest.split('/')
+    if (parts[0] !== '') return null
+    let name, tool
+    try {
+      name = decodeURIComponent(parts[1])
+      tool = parts.length === 4 ? decodeURIComponent(parts[3]) : ''
+    } catch { return null }
+    const target = this.connectors.get(name)
+    if (!target) return null
+    if (parts.length === 3 && parts[2] === 'openapi.json' && method === 'GET') {
+      return { url: new URL(target.pathname + '/openapi.json', target), sessionID: this.sessionID }
+    }
+    if (parts.length === 4 && parts[2] === 'tools' && tool && method === 'POST') {
+      return { url: new URL(target.pathname + '/tools/' + encodeURIComponent(tool), target), sessionID: this.sessionID, tool: true }
+    }
+    return null
   }
 
   deactivate(sessionID) {
@@ -205,6 +252,8 @@ export class CredentialBroker {
     this.sessionIdentity = null
     this.sessionID = ''
     this.routes.clear()
+    this.connectors.clear()
+    this.connectorsRoot = ''
     void this.get().catch(() => {})
   }
 
@@ -237,6 +286,20 @@ export class CredentialBroker {
         return
       }
       let route = sessionProxy ? this.routes.get(path.pathname) : null
+      const root = this.connectorsRoot
+      if (sessionProxy && !route && root && (path.pathname === root || path.pathname.startsWith(root + '/'))) {
+        route = this.connectorRoute(path.pathname.slice(root.length), req.method)
+        // A tool's raw MCP result instead of the flattened one: the only
+        // query a connector route takes.
+        if (route?.tool && path.search === '?envelope=full') route = { ...route, url: new URL(route.url.pathname + path.search, route.url), query: true }
+        if (route?.list && !path.search) {
+          req.resume()
+          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ connectors: [...this.connectors.keys()].sort() }))
+          return
+        }
+        if (route?.list) route = null
+      }
       if (!sessionProxy && path.pathname === '/gateway/chat/completions') route = { url: new URL('/v1/openai/chat/completions', this.platformURL), sessionID: '' }
       // A vendor route works for the workspace, not for one session: a
       // harness in a terminal has no session, and nothing is booked to one.
@@ -245,7 +308,7 @@ export class CredentialBroker {
       if (!route || !['GET', 'POST', 'DELETE'].includes(req.method)) { res.writeHead(404).end(); return }
       // A vendor's API takes parameters in the query (?beta=true); nothing
       // else here does.
-      if (path.search && !vendor) { res.writeHead(400).end(); return }
+      if (path.search && !vendor && !route.query) { res.writeHead(400).end(); return }
       const headers = new Headers()
       for (const [key, value] of Object.entries(req.headers)) {
         if (vendor && (key === UPSTREAM_AUTHORIZATION || key === UPSTREAM_API_KEY)) continue

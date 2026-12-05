@@ -384,3 +384,57 @@ test('the vendor refusing the harness\'s credential is not the platform refusing
   assert.equal(state.minted, 2)
   assert.equal(state.requests.at(-1).headers.authorization, 'Bearer zwai1.test.2')
 })
+
+test('scripts reach the session\'s gateway connectors through ZWRM_CONNECTORS_URL, as the session', async t => {
+  const { state, broker, spec } = await environment(t)
+  const child = await broker.activate(spec)
+  const base = child.env.ZWRM_CONNECTORS_URL
+  assert.ok(base.startsWith(broker.proxyURL + '/'), 'served on the session proxy, not the stable port')
+  assert.notEqual(new URL(base).pathname.split('/')[1], new URL(child.gateway_url).pathname.split('/')[1], 'the address reveals none of the session\'s other routes')
+  assert.equal(JSON.stringify(child).includes('zwai1.'), false)
+
+  const list = await fetch(base)
+  assert.equal(list.status, 200)
+  assert.deepEqual(await list.json(), { connectors: ['connector'] }, 'only gateway servers: the session tools have no REST face')
+
+  const call = await fetch(`${base}/connector/tools/${encodeURIComponent('get report')}`, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'zwrm-cli/test' }, body: '{"a":1}' })
+  assert.equal(call.status, 200)
+  assert.deepEqual(await call.json(), { ok: true })
+  const sent = state.accepted.at(-1)
+  assert.equal(sent.url, '/v1/mcp/org/connector/tools/get%20report')
+  assert.equal(sent.body, '{"a":1}')
+  const sessionToken = await broker.get('session')
+  assert.equal(sent.auth, `Bearer ${sessionToken}`, 'the session\'s identity, not the workspace\'s')
+
+  assert.equal((await fetch(`${base}/connector/openapi.json`)).status, 200)
+  assert.equal(state.accepted.at(-1).url, '/v1/mcp/org/connector/openapi.json')
+
+  const refused = [
+    [`${base}/zwrm/tools/x`, 'POST'],
+    [`${base}/connector/tools/x`, 'GET'],
+    [`${base}/connector/tools/`, 'POST'],
+    [`${base}/connector/tools/a/b`, 'POST'],
+    [`${base}/connector/openapi.json`, 'POST'],
+    [`${base}/connector`, 'POST'],
+    [`${base}/connector/tools/%E0%A4%A`, 'POST'],
+    [base, 'POST'],
+  ]
+  const before = state.accepted.length
+  for (const [url, method] of refused) assert.equal((await fetch(url, { method, ...(method === 'POST' ? { body: '{}' } : {}) })).status, 404, `${method} ${url}`)
+  assert.equal(state.accepted.length, before, 'nothing refused reaches the platform')
+  assert.equal((await fetch(`${base}/connector/tools/x?envelope=full`, { method: 'POST', body: '{}' })).status, 200)
+  assert.equal(state.accepted.at(-1).url, '/v1/mcp/org/connector/tools/x?envelope=full')
+  const counted = state.accepted.length
+  for (const q of ['?envelope=fuller', '?envelope=full&x=1', '?x=1']) assert.equal((await fetch(`${base}/connector/tools/x${q}`, { method: 'POST', body: '{}' })).status, 400, q)
+  assert.equal((await fetch(`${base}/connector/openapi.json?envelope=full`)).status, 400)
+  assert.equal((await fetch(`${base}?envelope=full`)).status, 404)
+  assert.equal(state.accepted.length, counted)
+  const stable = broker.url + new URL(base).pathname
+  assert.equal((await fetch(stable)).status, 404, 'the stable port serves no session connectors')
+
+  const next = await broker.activate({ ...spec, session_id: 'session2' })
+  assert.notEqual(next.env.ZWRM_CONNECTORS_URL, base)
+  assert.equal((await fetch(base)).status, 404, 'a later session invalidates the address')
+  broker.deactivate('session2')
+  assert.equal((await fetch(next.env.ZWRM_CONNECTORS_URL)).status, 404, 'an ended session\'s address stops working')
+})
