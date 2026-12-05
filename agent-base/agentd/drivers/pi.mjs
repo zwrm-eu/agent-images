@@ -103,8 +103,14 @@ export const SUPPORTED_PERMISSION_MODES = new Set(['default', 'bypassPermissions
 // instructions follow it as for any other session.
 export const hostedSystemPrompt = (spec) =>
   `You are an AI agent${spec.interactive ? ' that people talk to in a chat' : ''}. You work with the tools you are given and have no computer: there are no files${spec.hosted?.files ? ' but those of this chat' : ''}, no shell and no browser, so never offer to run something or to create a file${spec.hosted?.files ? ' your tools can\'t make' : ''}. ` +
-  (spec.hosted?.files ? `The files people attach, and images you make, are kept with this chat: read them with ${READ_FILE_TOOL}. ` : '') +
+  (spec.hosted?.files ? `The files people attach, and images you make, are kept with this chat: read them with ${READ_FILE_TOOL}. ` +
+    `Write a document for a person as a Markdown file with ${WRITE_FILE_TOOL}, which they can open and edit beside the chat; change part of a file with ${EDIT_FILE_TOOL}. ` : '') +
   'If a question needs something your tools can\'t do, say so.'
+
+// What such a session writes the chat's text files with (#2507). They ask
+// before writing as a computer's own write and edit tools do.
+const WRITE_FILE_TOOL = 'mcp__zwrm__write_file'
+const EDIT_FILE_TOOL = 'mcp__zwrm__edit_file'
 
 // What such a session reads its own skills, memories and files with (the
 // control plane's mcpserver/no_computer.go).
