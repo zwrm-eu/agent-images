@@ -423,3 +423,49 @@ test('a second create for a conversation that is starting waits for the first', 
   assert.equal(one.status, 201)
   assert.equal(two.status, 200)
 })
+
+test('a spare that waited longer than a conversation may last still takes one, and the conversation gets its full time', async () => {
+  let clock = Date.now()
+  const { host, call: c } = await startHost({}, { now: () => clock })
+  platform.reply = () => 'Still here.'
+  await platform.wait('a spare', () => [...host.slots].some((s) => !s.session && !s.exited))
+  await [...host.slots].find((s) => !s.session && !s.exited).ready
+  // The conversation comes 13 hours after the spare started.
+  clock += 13 * 3600_000
+  const taken = clock
+  const r = await c('POST', '/s/aged/v1/sessions', platform.spec('aged'))
+  assert.equal(r.status, 201, JSON.stringify(r.body))
+  const slot = host.sessions.get('aged')
+  host.guard(taken + 1000)
+  assert.equal(slot.killed, false, 'ended for the time its spare waited')
+  assert.equal((await say(c, 'aged', 'Hello')).status, 202)
+  await platform.idle('aged')
+  assert.equal(platform.of('aged', 'sdk.result')[0].payload.result, 'Still here.')
+  host.guard(taken + 12 * 3600_000 - 1000)
+  assert.equal(slot.killed, false, 'ended before its 12 hours')
+  host.guard(taken + 12 * 3600_000 + 1000)
+  assert.equal(slot.killed, true, 'not ended once its 12 hours are up')
+  assert.match(slot.endedFor, /12 hours/)
+  await slot.gone
+  assert.match(slot.how, /SIGKILL: it had its conversation for 12 hours/)
+})
+
+test('a process that refuses its session says why, and a new create for it gets another one', async () => {
+  const { host, call: c } = await startHost()
+  platform.reply = () => 'Started after all.'
+  const r = await c('POST', '/s/refused/v1/sessions', { ...platform.spec('refused'), harness: 'no-such-harness' })
+  assert.equal(r.status, 400, JSON.stringify(r.body))
+  assert.match(r.body.error, /needs the pi harness/)
+  const refused = [...host.slots].find((s) => s.session === 'refused')
+  assert.ok(!host.sessions.has('refused'), 'the refusing process still answers for the session')
+  const again = await c('POST', '/s/refused/v1/sessions', platform.spec('refused'))
+  assert.equal(again.status, 201, JSON.stringify(again.body))
+  const started = host.sessions.get('refused')
+  assert.notEqual(started, refused)
+  await refused.gone
+  assert.match(refused.how, /its session did not start \(400\)/)
+  assert.equal(host.sessions.get('refused'), started, 'the refused process took the new one with it')
+  assert.equal((await say(c, 'refused', 'Hello')).status, 202)
+  await platform.idle('refused')
+  assert.equal(platform.of('refused', 'sdk.result')[0].payload.result, 'Started after all.')
+})

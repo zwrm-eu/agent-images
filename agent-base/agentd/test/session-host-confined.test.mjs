@@ -55,7 +55,10 @@ async function hostile(script, { memoryMB = 200, session = '' } = {}) {
   try {
     slot = host.startSlot(hostileJail)
     slot.session = session
-    if (session) host.sessions.set(session, slot)
+    if (session) {
+      slot.takenAt = host.now()
+      host.sessions.set(session, slot)
+    }
     await slot.ready.catch(() => {})
     const deadline = Date.now() + 10_000
     while (!slot.exited && !lines.some((l) => l.endsWith(' DONE')) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
