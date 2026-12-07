@@ -310,7 +310,8 @@ test('claude never auto-approves a question, and keeps the tool for delegate run
   const isQuestion = src.indexOf("const isQuestion = toolName === 'AskUserQuestion'")
   const autoApprove = src.indexOf('if (!isQuestion && spec.auto_approve')
   assert.ok(isQuestion !== -1 && autoApprove > isQuestion, 'the question check must precede run auto-approve')
-  assert.match(src, /asksQuestions\(spec\) \? \{\} : \{ disallowedTools: \['AskUserQuestion'\] \}/)
+  assert.match(src, /asksQuestions\(spec\) \? \[\] : \['AskUserQuestion'\]/)
+  assert.match(src, /\.\.\.\(disallowedTools\.length > 0 \? \{ disallowedTools \} : \{\}\)/)
   assert.match(await readFile(SERVER, 'utf8'), /'task-questions'/)
 })
 

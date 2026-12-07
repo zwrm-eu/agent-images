@@ -56,6 +56,30 @@ const DRAIN_REEMIT_GRACE_MS = 5_000
 // the plan the model asks to go ahead with.
 const PERSON_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
 
+// The CLI's own web tools. WebSearch runs on Anthropic's servers, where the
+// VM's network policy doesn't reach; WebFetch reads pages from the VM.
+export const CLAUDE_WEB_TOOLS = Object.freeze(['WebSearch', 'WebFetch'])
+
+// claudeDisallowedTools is what a session's CLI is never offered: a bare
+// name in disallowedTools removes the tool from the model's context
+// entirely, in every permission mode.
+//
+// AskUserQuestion blocks on a human answer; an unattended run has none —
+// and at SDK 0.3.201 it auto-resolves with EMPTY answers (claude-code
+// #30983), so the model would continue on fabricated certainty.
+// Interactive sessions keep it: it surfaces through the permission flow,
+// which carries answers via updated_input. A delegate's run (#1912) keeps
+// it: the agent that asked answers.
+//
+// The web tools go where the agent's internet access is off (spec.web_off,
+// set by the control plane from the agent's effective network policy).
+export function claudeDisallowedTools(spec) {
+  return [
+    ...(asksQuestions(spec) ? [] : ['AskUserQuestion']),
+    ...(spec?.web_off ? CLAUDE_WEB_TOOLS : []),
+  ]
+}
+
 const CLOSED = Symbol('closed')
 
 // Feeds the SDK's AsyncIterable prompt: HTTP message posts push, the input
@@ -533,6 +557,8 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
   const env = brokeredModelEnv({ ...CLAUDE_SESSION_ENV, ...process.env, ...(spec.env || {}) })
   const brokered = brokeredModelSettings()
   if (brokered) h.log('claude session: model requests go through the platform')
+  const disallowedTools = claudeDisallowedTools(spec)
+  if (spec.web_off) h.log('claude session: internet access is off; WebSearch and WebFetch are not offered')
   const options = {
     cwd: spec.cwd || process.env.HOME || '/home/agent',
     env,
@@ -546,14 +572,9 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
     // permissionMode above remains authoritative — but it lets an interactive
     // session's Ask/Bypass selector work for the lifetime of the SDK query.
     allowDangerouslySkipPermissions: true,
-    // AskUserQuestion blocks on a human answer; an unattended run has none —
-    // and at SDK 0.3.201 it auto-resolves with EMPTY answers (claude-code
-    // #30983), so the model would continue on fabricated certainty. A bare
-    // name in disallowedTools removes the tool from the model's context
-    // entirely. Interactive sessions keep it: it surfaces through the
-    // permission flow, which carries answers via updated_input.
-    // A delegate's run (#1912) keeps it: the agent that asked answers.
-    ...(asksQuestions(spec) ? {} : { disallowedTools: ['AskUserQuestion'] }),
+    // A question without anyone to answer it, and the web tools of an agent
+    // whose internet access is off (claudeDisallowedTools).
+    ...(disallowedTools.length > 0 ? { disallowedTools } : {}),
     ...(platformToolIds.size > 0 ? { allowedTools: [...platformToolIds] } : {}),
     // The Agent SDK defaults to an EMPTY system prompt and no settings files.
     // Interactive sessions want stock Claude Code behavior: the claude_code

@@ -635,6 +635,22 @@ test('append_system_prompt rides developerInstructions, never baseInstructions',
   await ctx.driver.shutdownStop()
 })
 
+test("an agent whose internet access is off gets no codex web search, a resumed thread included", async () => {
+  const off = await build(newHarness({ spec: { web_off: true } }))
+  assert.equal(sentCalls(off.tracePath, 'thread/start')[0].config.web_search, 'disabled')
+  await off.driver.shutdownStop()
+
+  // A thread started with it on loses it when it is resumed.
+  const resumed = await build(newHarness({ spec: { web_off: true, resume_sdk_session_id: 'thread-abc' } }))
+  assert.equal(sentCalls(resumed.tracePath, 'thread/resume')[0].config.web_search, 'disabled')
+  await resumed.driver.shutdownStop()
+
+  // Otherwise codex keeps its own default.
+  const on = await build(newHarness({ spec: {} }))
+  assert.equal('web_search' in sentCalls(on.tracePath, 'thread/start')[0].config, false)
+  await on.driver.shutdownStop()
+})
+
 test('bypassPermissions and default map onto distinct codex approval/sandbox pairs', async () => {
   const bypass = await build(newHarness({ spec: { permission_mode: 'bypassPermissions' } }))
   const b = sentCalls(bypass.tracePath, 'thread/start')[0]

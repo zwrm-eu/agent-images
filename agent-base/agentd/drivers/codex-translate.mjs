@@ -366,6 +366,23 @@ export function sandboxConfigFor(mode) {
   return { sandbox_workspace_write: { network_access: true } }
 }
 
+// webConfigFor is the thread config that switches codex's own web search off
+// for a session whose agent's internet access is off (spec.web_off, set by the
+// control plane from the agent's effective network policy). The search runs
+// on OpenAI's servers, where the VM's network policy doesn't reach.
+//
+// Verified on the pinned 0.173.0 against a recording model endpoint: with
+// web_search "disabled" in thread/start's config, no request to the model
+// carries the web_search tool, and the same holds at thread/resume of a
+// thread started with it on, while one without it carries the tool. It wins
+// over the workspace's own config.toml (web_search = "live", [tools]
+// web_search = true, [features] web_search_request or web_search_cached).
+// The setting is version-sensitive (it replaced [tools] web_search):
+// re-verify it on the next pin move.
+export function webConfigFor(spec) {
+  return spec?.web_off ? { web_search: 'disabled' } : {}
+}
+
 // sandboxPolicyFor is the STRUCTURED sandbox for a per-turn override, which is
 // how a mid-session permission-mode switch actually moves the sandbox —
 // `turn/start` takes `sandboxPolicy`, and only `thread/start` takes the plain

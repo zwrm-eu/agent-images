@@ -502,6 +502,21 @@ test('every session, a resume included, runs on its own append, never a recorded
   }
 })
 
+test('an agent whose internet access is off is never offered the web tools; a question keeps its own rule', () => {
+  for (const [spec, want] of [
+    [{}, undefined],
+    [{ web_off: true }, ['WebSearch', 'WebFetch']],
+    [{ interactive: false }, ['AskUserQuestion']],
+    [{ interactive: false, web_off: true }, ['AskUserQuestion', 'WebSearch', 'WebFetch']],
+    [{ interactive: false, questions: true, web_off: true }, ['WebSearch', 'WebFetch']],
+    [{ permission_mode: 'bypassPermissions', web_off: true }, ['WebSearch', 'WebFetch']],
+  ]) {
+    const { fake } = build(spec)
+    assert.deepEqual(fake.options.disallowedTools, want, JSON.stringify(spec))
+    fake.end()
+  }
+})
+
 // What the CLI asks in every mode (#1950): an rm it can't resolve.
 const rmCheck = {
   toolName: 'Bash',

@@ -61,6 +61,8 @@ const ENUMS = {
 
 class ProtocolError extends Error {}
 
+const WEB_SEARCH_MODES = new Set(['disabled', 'cached', 'indexed', 'live'])
+
 function validate(method, params) {
   const known = KNOWN[method]
   if (!known) return
@@ -72,6 +74,13 @@ function validate(method, params) {
     if (v !== undefined && v !== null && !allowed.has(v)) {
       throw new ProtocolError(`invalid ${method} ${key} '${v}'`)
     }
+  }
+  // config is codex's own configuration, mostly open; the values the driver
+  // sets are checked against the pinned schema (Config.web_search is a
+  // WebSearchMode).
+  const webSearch = params?.config?.web_search
+  if (webSearch !== undefined && !WEB_SEARCH_MODES.has(webSearch)) {
+    throw new ProtocolError(`invalid ${method} config.web_search '${webSearch}'`)
   }
   if (params?.sandboxPolicy && !params.sandboxPolicy.type) {
     throw new ProtocolError(`${method} sandboxPolicy is missing 'type'`)

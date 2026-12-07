@@ -45,6 +45,7 @@ import {
   resultPayload,
   sandboxConfigFor,
   sandboxPolicyFor,
+  webConfigFor,
   toolResultPayload,
   toolUsePayload,
   usagePayload,
@@ -991,8 +992,13 @@ export async function createCodexDriver(s, spec, h) {
       // run outside a git repository.
       skip_git_repo_check: true,
       ...sandboxConfigFor(mode),
+      // No web search where the agent's internet access is off. On every
+      // thread/start and thread/resume (threadParams rides both), so a
+      // thread started with it on loses it too.
+      ...webConfigFor(spec),
     },
   }
+  if (spec.web_off) h.log('codex: internet access is off; its web search is switched off')
 
   // Resume decision. Codex freezes a thread's dynamic tools at creation and
   // re-offers them on resume, so a thread created with a different CONNECTOR
