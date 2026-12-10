@@ -67,6 +67,7 @@ import {
   SWITCHING_MESSAGE,
   UNDELIVERED_MESSAGE,
 } from './session-setup.mjs'
+import { END_IDLE_GRACE_MS, END_POLL_MS, END_STOP_GRACE_MS, endOverdue } from './session-end.mjs'
 import { loadImageMCPServers, withImageServers } from './image-mcp.mjs'
 import { desktopStatus, loadDesktop, relayVNC, startDesktop, writeControl } from './desktop.mjs'
 import { byteRange, UploadCounter, uploadBudget, volumeFullError } from './workspace-files.mjs'
@@ -371,6 +372,11 @@ async function startSession(spec) {
     pusher: new EventPusher(spec.callback_url, spec.session_id, { broker, log, onStopped: (reason) => endUndeliverable(s, reason) }),
     lastResult: null,
     ending: false,
+    // When the session was asked to end, and the timer that stops a harness
+    // still running once the turn is over (session-end.mjs).
+    endingSince: 0,
+    endTimer: null,
+    forceEnding: false,
     driver: null,
     // Retained for model changes and seed-deferred driver construction.
     spec,
@@ -1370,7 +1376,8 @@ async function handleAskTools(req, res, s) {
 
 // Graceful end: the current turn finishes (an abrupt stop is what /interrupt
 // is for), but nothing may block on a human anymore — pending approvals are
-// denied and later tool prompts auto-deny via s.ending.
+// denied and later tool prompts auto-deny via s.ending. A harness still
+// running once the turn is over is stopped (session-end.mjs).
 function handleEnd(res, s) {
   endSession(s)
   send(res, 202, { ending: true })
@@ -1378,10 +1385,57 @@ function handleEnd(res, s) {
 
 function endSession(s) {
   s.ending = true
+  s.endingSince ||= Date.now()
   cancelPendingPermissions(s, 'session ended')
   cancelPendingParks(s, 'session ended')
   abandonSetup(s, 'session ended')
   s.driver.beginEnd()
+  armEndTimer(s)
+}
+
+function armEndTimer(s) {
+  if (s.endTimer || s.forceEnding || isDone(s)) return
+  s.endTimer = setInterval(() => maybeForceEnd(s), END_POLL_MS)
+  s.endTimer.unref?.()
+}
+
+function stopEndTimer(s) {
+  clearInterval(s.endTimer)
+  s.endTimer = null
+}
+
+function maybeForceEnd(s) {
+  if (session !== s || isDone(s) || shuttingDown) return stopEndTimer(s)
+  // The seed stub has no harness to stop; its End is immediate.
+  if (typeof s.driver?.retire !== 'function') return
+  if (!endOverdue(s)) return
+  stopEndTimer(s)
+  void forceEnd(s)
+}
+
+// forceEnd stops a harness that outlived its session's end, the way a set-up
+// change stops one, and ends the session as the driver would have: the
+// control plane finalizes it on session.ended. A harness that can't be
+// confirmed stopped takes the daemon with it, as in a set-up change, so no
+// second harness can start on its transcript.
+async function forceEnd(s) {
+  s.forceEnding = true
+  const background = countBackgroundTasks(s.backgroundTasks)
+  log(`session ${s.id}: the ${s.harness} harness is still running ${END_IDLE_GRACE_MS / 1000}s after the session ended${background > 0 ? ` (${background} background task(s))` : ''}; stopping it`)
+  const stopped = await retireDriver(s, END_STOP_GRACE_MS, 'the end')
+  clearTaskLedger(s.backgroundTasks)
+  if (!stopped) {
+    log(`session ${s.id}: FATAL: the ${s.harness} harness did not stop after the session ended; exiting so no second harness can start on its transcript`)
+    // The session is done once its end is sent: refuse the create that
+    // would follow it while the process is on its way out.
+    releasing = true
+  }
+  // Drivers sync before they report the end; a stopped one may not have.
+  await persist(s)
+  endNeverStartedSession(s)
+  if (stopped) return
+  await s.pusher.drain(5000)
+  process.exit(1)
 }
 
 // ---- Live set-up change (#2004) ------------------------------------------------------
@@ -1594,7 +1648,7 @@ async function applySetup(s) {
 // retireDriver stops the harness quietly, bounded throughout: one that won't
 // stop on its own within grace is killed, and false means even that wasn't
 // confirmed — a second harness must never run on the same transcript.
-async function retireDriver(s, grace) {
+async function retireDriver(s, grace, during = 'the set-up change') {
   const d = s.driver
   // A wind-down that fails can't vouch the harness is gone.
   const stopped = d.retire().then(() => true, (err) => {
@@ -1602,7 +1656,7 @@ async function retireDriver(s, grace) {
     return false
   })
   if (await settledWithin(stopped, grace)) return true
-  log(`session ${s.id}: harness still running ${grace / 1000}s into the set-up change; stopping it`)
+  log(`session ${s.id}: harness still running ${grace / 1000}s into ${during}; stopping it`)
   try {
     const force = typeof d.forceStop === 'function' ? d.forceStop() : d.shutdownStop()
     await settledWithin(Promise.resolve(force).catch((err) => log(`session ${s.id}: harness stop failed: ${err?.message || err}`)), RETIRE_ABORT_MS)

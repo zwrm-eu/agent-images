@@ -754,6 +754,27 @@ test('forceStop kills a CLI that will not leave, through the abort the SDK honou
   assert.deepEqual(events.slice(mark).map((e) => e.type), [], 'still no session.ended or session.error')
 })
 
+// An ended session whose CLI stays up for a background task: the daemon
+// stops it as a set-up change does, then reports the end itself
+// (session-end.mjs). The driver's part is to wind down quietly after beginEnd.
+test('a CLI kept up by background work after beginEnd stops on retire and forceStop, quietly', async () => {
+  const { s, driver, fake, events } = build()
+  await turnLeavingBackgroundTask(driver, fake, events)
+  driver.beginEnd()
+  await sleep(20)
+  assert.equal(s.state, 'idle', 'the background task keeps the CLI, and the session, up')
+  const mark = events.length
+  let retired = false
+  const done = driver.retire().then(() => { retired = true })
+  await sleep(20)
+  assert.equal(retired, false)
+  driver.forceStop()
+  assert.equal(fake.options.abortController.signal.aborted, true)
+  fake.end()
+  await done
+  assert.deepEqual(events.slice(mark).map((e) => e.type), [], 'no session.ended or session.error: the daemon sends the end')
+})
+
 test("after a compaction the context meter keeps the model's window, not the point Claude Code compacts at", async () => {
   const { driver, fake, events } = build()
   fake.contextUsage = { totalTokens: 12_000, maxTokens: 400_000, rawMaxTokens: 400_000 }
