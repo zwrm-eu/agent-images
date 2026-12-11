@@ -120,6 +120,20 @@ function compactedUsage(estimate) {
 async function runTurn(turnId) {
   notify('turn/started', { threadId: THREAD_ID, turn: { id: turnId, items: [], status: 'inProgress', error: null } })
 
+  if (scenario === 'rate-limits') {
+    // A ChatGPT login's limits (#2649), shaped as 0.173.0's
+    // AccountRateLimitsUpdatedNotification: sent again unchanged, then a
+    // partial update naming one window.
+    const window = (usedPercent, windowDurationMins) => ({ usedPercent, windowDurationMins, resetsAt: 1797375600 })
+    const snapshot = (primary, secondary) => ({
+      limitId: 'codex', limitName: null, normalModelSlug: null, primary, secondary, credits: null,
+      individualLimit: null, spendControlReached: null, planType: 'plus', rateLimitReachedType: null,
+    })
+    notify('account/rateLimits/updated', { rateLimits: snapshot(window(42, 300), window(7, 10080)) })
+    notify('account/rateLimits/updated', { rateLimits: snapshot(window(42, 300), window(7, 10080)) })
+    notify('account/rateLimits/updated', { rateLimits: snapshot(window(43, 300), null) })
+  }
+
   if (scenario === 'auto-compaction') {
     // The app-server compacted on its own mid-turn (#1553): no request
     // preceded it, so the driver must record it itself, once. The

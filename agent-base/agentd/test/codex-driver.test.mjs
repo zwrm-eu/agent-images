@@ -242,6 +242,21 @@ test('setModel re-points the NEXT turn/start and leaves the thread alone (#1552)
   await ctx.driver.shutdownStop()
 })
 
+test('a ChatGPT login\'s limits go to the control plane live-only, and only when they change (#2649)', async () => {
+  const ctx = await build(newHarness({ scenario: 'rate-limits' }))
+  ctx.driver.start()
+  assert.equal(ctx.driver.queueMessage('hi'), true)
+  await until(ctx.events, (e) => ofType(e, 'sdk.result').length === 1, 'result')
+  const limits = ofType(ctx.events, 'codex.rate_limits')
+  assert.equal(limits.length, 2, 'the unchanged repeat is not sent again')
+  assert.ok(limits.every((e) => e.ephemeral), 'never stored in the timeline')
+  assert.deepEqual(limits[0].payload.primary, { usedPercent: 42, windowDurationMins: 300, resetsAt: 1797375600 })
+  assert.equal(limits[0].payload.secondary.windowDurationMins, 10080)
+  assert.equal(limits[1].payload.primary.usedPercent, 43)
+  assert.equal(limits[1].payload.secondary, null, 'a partial update goes on as codex sent it')
+  await ctx.driver.shutdownStop()
+})
+
 test('compact asks the app-server between turns and resolves on its signal; auto-compactions are recorded once (#1553)', async () => {
   const ctx = await build(newHarness({ scenario: 'simple' }))
   ctx.driver.start()

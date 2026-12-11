@@ -598,6 +598,9 @@ export async function createCodexDriver(s, spec, h) {
   let compactionTurnId = null
   // The model's context window, from thread/tokenUsage/updated (#1553).
   let lastContextWindow = null
+  // The last account/rateLimits/updated passed on (#2649), so only a change
+  // goes out.
+  let lastRateLimits = null
   // The pinned app-server's contextCompaction item carries only an id (no
   // counts, checked in codex-cli 0.173.0), so this yields {} today; the
   // names are read defensively for a build that adds them.
@@ -748,6 +751,20 @@ export async function createCodexDriver(s, spec, h) {
             // will move and a dropped TOOL CALL would be invisible.
             h.log(`codex: unhandled thread item type ${item.type}`)
           }
+          break
+        }
+
+        case 'account/rateLimits/updated': {
+          // How much of the ChatGPT subscription is used (#2649), for the
+          // control plane alone: live-only, never in the timeline. The
+          // snapshot is passed on as codex sent it; an update may name one
+          // window only, and the control plane keeps the other.
+          const limits = params?.rateLimits
+          if (!limits || typeof limits !== 'object') break
+          const seen = JSON.stringify(limits)
+          if (seen === lastRateLimits) break
+          lastRateLimits = seen
+          s.pusher.emit('codex.rate_limits', limits, { ephemeral: true })
           break
         }
 
