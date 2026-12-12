@@ -2,7 +2,7 @@
 // A scripted stand-in for `codex app-server`, used by codex-driver.test.mjs.
 //
 // It speaks the same newline-delimited JSON-RPC the real binary does (verified
-// against @openai/codex 0.173.0) and replays a scenario named by
+// against @openai/codex 0.177.3) and replays a scenario named by
 // FAKE_CODEX_SCENARIO, so the driver's turn state machine, approval gate, and
 // result contract can be tested without an API key or a network.
 
@@ -31,10 +31,10 @@ const KNOWN = {
     'ephemeral', 'experimentalRawEvents', 'historyMode', 'mockExperimentalField', 'model',
     'modelProvider', 'multiAgentMode', 'permissions', 'personality', 'projectId',
     'runtimeWorkspaceRoots', 'sandbox', 'selectedCapabilityRoots', 'serviceName', 'serviceTier',
-    'sessionStartSource', 'threadSource']),
+    'sessionStartSource', 'threadSource', 'useSearchMcp']),
   'thread/resume': new Set(['approvalPolicy', 'approvalsReviewer', 'baseInstructions', 'config', 'cwd',
     'developerInstructions', 'excludeTurns', 'history', 'initialTurnsPage', 'model', 'modelProvider',
-    'path', 'permissions', 'personality', 'runtimeWorkspaceRoots', 'sandbox', 'serviceTier', 'threadId']),
+    'path', 'permissions', 'personality', 'runtimeWorkspaceRoots', 'sandbox', 'serviceTier', 'threadId', 'useSearchMcp']),
   'turn/start': new Set(['additionalContext', 'approvalPolicy', 'approvalsReviewer',
     'clientUserMessageId', 'collaborationMode', 'cwd', 'cyberAccessProgram', 'disabledPluginIds', 'effort', 'environments',
     'input', 'model', 'multiAgentMode', 'outputSchema', 'parentTurnId', 'permissions', 'personality',
@@ -51,11 +51,11 @@ const ENUMS = {
   approvalPolicy: new Set(['untrusted', 'on-failure', 'on-request', 'never']),
   sandbox: new Set(['read-only', 'workspace-write', 'danger-full-access']),
   // The PLATFORM ladder, which is what the driver may legitimately send. Codex
-  // itself types ReasoningEffort as an open string in 0.173 and validates it
+  // itself types ReasoningEffort as an open string in 0.177.3 and validates it
   // nowhere locally, so this set exists to catch the driver inventing a level,
   // not to mirror a protocol enum. ('minimal' is gone: no model in the pinned
-  // lineup offers it. 'ultra' is deliberately absent — codex has it, the
-  // platform ladder does not.)
+  // lineup offers it. 'ultra' and 'persistent' are outside the
+  // platform ladder.)
   effort: new Set(['low', 'medium', 'high', 'xhigh', 'max']),
 }
 
