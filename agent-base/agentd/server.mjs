@@ -232,12 +232,22 @@ function setState(s, state, extra = {}) {
   // Start before the working status so the complete provider stream carries
   // one ID. A same-state working call with no active ID is a new turn racing
   // an interrupt; it must still open a boundary.
-  if (state === 'working' && !s.pusher.turns.activeTurnId) s.pusher.beginTurn(s.harness)
+  if (state === 'working' && !s.pusher.turns.activeTurnId) s.pusher.beginTurn(s.harness, s.isolatedInput?.origin)
   if (state === 'idle' && s.pusher.turns.activeTurnId) s.pusher.completeTurn('completed')
   if (s.state === state) return
   s.state = state
   if (state === 'idle') s.idleSince = Date.now()
   s.pusher.emit('session.status', { state, ...extra })
+  if (state === 'idle') releaseIsolatedInput(s)
+}
+
+// Keep steering messages outside pi's follow-up queue until the whole
+// isolated turn (including an abort and its late SDK events) has drained.
+// The ordinary set-up queue already handles a sharing change in the meantime.
+function releaseIsolatedInput(s) {
+  if (!s.isolatedInput || s.state !== 'idle' || isTurnDraining(s)) return
+  s.isolatedInput = null
+  if (!s.ending && !inputHeld(s)) replayHeld(s)
 }
 
 // Rotate a provider-native CLI turn without manufacturing an idle edge. The
@@ -365,6 +375,8 @@ async function startSession(spec) {
     // The control plane's message ids lately taken (#1910): one sent again
     // after an unclear answer is dropped.
     messageIds: new RecentIds(),
+    canceledMemberInputs: new RecentIds(),
+    isolatedInput: null,
     // 'command' spans a synchronous slash-command turn; 'shell' spans the
     // immediate subprocess. Both exclude message/command/shell admission so
     // output and turn boundaries cannot interleave ambiguously.
@@ -1054,12 +1066,31 @@ async function handleCreate(req, res) {
   send(res, 201, { session_id: s.id, state: s.state })
 }
 
-async function handleMessage(req, res, s) {
+// Dedicated endpoints make this fail closed on an older daemon. The source
+// comes from the authenticated route, never from a chat message's content.
+function reserveMemberTurn(s, source, body, input) {
+  requireIdle(s, 'starting a voice or deferred message')
+  if (s.ending || inputHeld(s) || isTurnDraining(s) || s.isolatedInput || s.pusher.turns.activeTurnId) {
+    throw Object.assign(new Error('session is not ready for a new turn'), { status: 409 })
+  }
+  if (s.harness !== 'pi' || !s.spec.interactive || !input.authorId || input.platform || body.attribute_author ||
+      s.spec.instructions_scope?.split(';')[0] !== `member:${input.authorId}`) {
+    throw badRequest('voice and deferred messages require the owner of a private pi chat')
+  }
+  if (source === 'voice' && (input.visible.attachments.length || (body.voice_brief != null && typeof body.voice_brief !== 'string'))) {
+    throw badRequest('invalid spoken message')
+  }
+  s.isolatedInput = { origin: { source, message_id: input.messageId }, brief: body.voice_brief }
+}
+
+async function handleMessage(req, res, s, source = '') {
   const body = await readBody(req)
   // A message the control plane sends itself (#1910) carries a kind and no
   // author, and an id so that one sent again is taken once.
   const platform = body.source === 'platform' ? (typeof body.platform_kind === 'string' && body.platform_kind.trim() ? body.platform_kind.trim() : 'message') : ''
   const messageId = cleanMessageId(body.message_id)
+  if (source && (!messageId || body.message_id !== messageId)) throw badRequest('invalid message_id')
+  if (source && s.canceledMemberInputs.has(messageId)) return send(res, 409, { error: 'message canceled' })
   if (messageId && s.messageIds.has(messageId)) return send(res, 202, { queued: true, duplicate: true })
   // Who is speaking (shared chats, #1784): stamped on the durable user
   // message for every viewer, and led into the prompt only when the control
@@ -1082,6 +1113,7 @@ async function handleMessage(req, res, s) {
     attachments: prepared.attachments,
     ...(author ? { author } : {}),
     ...(platform ? { source: 'platform', platform_kind: platform } : {}),
+    ...(source ? { source } : {}),
     ...(messageId ? { message_id: messageId } : {}),
   }
   const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId }
@@ -1090,6 +1122,8 @@ async function handleMessage(req, res, s) {
   if (!keepsInput(s.authorFilter, input)) return send(res, 409, { error: UNDELIVERED_MESSAGE, state: s.state })
   // The chat's sharing is changing (#2004): what is said now is for the
   // harness on the new set-up, not the one still running.
+  if (source) reserveMemberTurn(s, source, body, input)
+  else if (s.isolatedInput) return holdMessage(res, s, input)
   if (inputHeld(s)) return holdMessage(res, s, input)
   requireNotBusy(s)
   const pendingCount = s.pendingContexts.length
@@ -1097,6 +1131,7 @@ async function handleMessage(req, res, s) {
     ? `${prepared.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
     : prepared.prompt
   if (isDone(s) || !s.driver.queueMessage(prompt)) {
+    if (source) s.isolatedInput = null
     return send(res, 409, { error: 'session is not accepting messages', state: s.state })
   }
   if (pendingCount > 0) s.pendingContexts.splice(0, pendingCount)
@@ -1205,13 +1240,27 @@ async function handleShell(req, res, s) {
 }
 
 function emitUserMessage(s, message) {
-  s.pusher.beginTurn(s.harness)
+  s.pusher.beginTurn(s.harness, s.isolatedInput?.origin)
   // Keep the existing event name for rolling-deploy compatibility: older
   // dashboards ignore the new text field while continuing to render files.
   s.pusher.emit('message.context', message)
 }
 
+async function handleMemberInterrupt(req, res, s, source) {
+  const body = await readBody(req)
+  if (!body.message_id || cleanMessageId(body.message_id) !== body.message_id) throw badRequest('invalid message_id')
+  // An interrupt may overtake a delayed admission whose response was lost.
+  // Fence the ID before checking which turn is currently running.
+  if (!s.messageIds.has(body.message_id)) s.canceledMemberInputs.add(body.message_id)
+  const origin = s.isolatedInput?.origin
+  if (origin?.source !== source || origin.message_id !== body.message_id || !s.pusher.turns.activeTurnId) {
+    return send(res, 202, { interrupted: false })
+  }
+  return handleInterrupt(res, s)
+}
+
 async function handleInterrupt(res, s) {
+  if (s.isolatedInput && isTurnDraining(s)) return send(res, 202, { interrupted: false })
   // Parks have no SDK abort signal (unlike canUseTool promises): resolve them
   // before interrupting so the aborted turn is never left waiting on one.
   cancelPendingParks(s, 'interrupted')
@@ -1223,6 +1272,7 @@ async function handleInterrupt(res, s) {
     await s.driver.interrupt()
   } finally {
     s.pusher.finishDrainingTurn(drainingTurnId)
+    releaseIsolatedInput(s)
   }
   send(res, 202, { interrupted: true })
 }
@@ -1895,7 +1945,7 @@ const server = createServer(async (req, res) => {
         // workspace is re-seeded, the harness restarts in place on the new
         // instructions, resuming the conversation (session.setup_applied).
         // Without it the CP ends the session to change its set-up.
-        caps: ['mcp', 'escalation', 'tool-asks', 'files', 'file-search', 'message-context', 'bulk-attachments', 'park', 'reclaim', 'skillfetch', 'pi-multiprovider', 'pi-gateway', 'opencode-gateway', 'background-tasks', 'tool-policy', 'agent-identity', 'commands', 'shell', 'model-switch', 'compact', 'image-mcp', 'desktop', 'speaker-attribution', 'session-instructions', 'platform-messages', 'task-questions', 'task-waits', 'session-setup', ...HARNESS_CAPS],
+        caps: ['mcp', 'escalation', 'tool-asks', 'files', 'file-search', 'message-context', 'bulk-attachments', 'park', 'reclaim', 'skillfetch', 'pi-multiprovider', 'pi-gateway', 'opencode-gateway', 'background-tasks', 'tool-policy', 'agent-identity', 'commands', 'shell', 'model-switch', 'compact', 'image-mcp', 'desktop', 'speaker-attribution', 'session-instructions', 'platform-messages', 'task-questions', 'task-waits', 'session-setup', 'spoken-messages', ...HARNESS_CAPS],
         active_session: session && !isDone(session) ? session.id : null,
         state: session?.state ?? null,
         // A session ended because its events could no longer reach the
@@ -1961,6 +2011,10 @@ const server = createServer(async (req, res) => {
       if (req.method === 'GET' && parts.length === 3) return send(res, 200, snapshot(s))
       if (req.method === 'GET' && action === 'commands' && parts.length === 4) return await handleCommands(res, s)
       if (req.method === 'POST' && action === 'messages' && parts.length === 4) return await handleMessage(req, res, s)
+      if (req.method === 'POST' && action === 'spoken-messages' && parts.length === 4) return await handleMessage(req, res, s, 'voice')
+      if (req.method === 'POST' && action === 'deferred-messages' && parts.length === 4) return await handleMessage(req, res, s, 'deferred')
+      if (req.method === 'POST' && action === 'interrupt-spoken' && parts.length === 4) return await handleMemberInterrupt(req, res, s, 'voice')
+      if (req.method === 'POST' && action === 'interrupt-message' && parts.length === 4) return await handleMemberInterrupt(req, res, s, 'deferred')
       if (req.method === 'POST' && action === 'command' && parts.length === 4) return await handleCommand(req, res, s)
       if (req.method === 'POST' && action === 'shell' && parts.length === 4) return await handleShell(req, res, s)
       if (req.method === 'POST' && action === 'interrupt' && parts.length === 4) return await handleInterrupt(res, s)

@@ -469,3 +469,109 @@ test('a process that refuses its session says why, and a new create for it gets 
   await platform.idle('refused')
   assert.equal(platform.of('refused', 'sdk.result')[0].payload.result, 'Started after all.')
 })
+
+for (const mode of ['default', 'bypassPermissions']) {
+  test(`spoken pi turns expose and execute only knowledge search and preserve ${mode}`, async (t) => {
+    const { call: c, host } = await startHost({ spare: 0 })
+    const session = 'voice-' + mode
+    const base = `/s/${session}/v1/sessions`
+    const post = (action, body) => c('POST', `${base}/${session}/${action}`, body)
+    const member = { author: { id: 'alice' }, message_id: 'spoken', text: '/compact literal', voice_brief: 'Earlier draft' }
+    const before = platform.tools
+    t.after(async () => { platform.tools = before; await host.close() })
+    platform.tools = ['lookup', 'search_knowledge', 'read_skill', 'read_file', 'delegate_task'].map((name) => ({
+      name, description: name, inputSchema: { type: 'object', properties: {} },
+    }))
+    const spec = platform.spec(session, { permission_mode: mode, instructions_scope: 'member:alice;instructions:2' })
+    assert.equal((await c('POST', base, spec)).status, 201)
+    const calls = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_file', 'mcp__zwrm__delegate_task', 'mcp__zwrm__lookup', 'mcp__zwrm__search_knowledge']
+    platform.reply = () => calls.length ? { tool: calls.shift() } : 'That will take some time. <voice>{"brief":"Make the report"}</voice>'
+    assert.equal((await post('spoken-messages', { ...member, author: { id: 'bob' } })).status, 400)
+    assert.equal((await post('spoken-messages', { ...member, message_id: '' })).status, 400)
+    assert.equal((await post('spoken-messages', member)).status, 202)
+    assert.equal((await post('spoken-messages', member)).body.duplicate, true)
+    if (mode === 'default') {
+      const question = await platform.wait('permission', () => platform.of(session, 'permission.request')[0])
+      assert.equal(question.payload.tool_name, 'mcp__zwrm__search_knowledge')
+      assert.equal((await post('spoken-messages', { ...member, message_id: 'yes', text: 'yes' })).status, 409)
+      assert.equal(platform.toolCalls.filter((x) => x.session === session).length, 0)
+      await post('permissions/' + question.payload.request_id, { behavior: 'allow' })
+    }
+    await platform.idle(session)
+    const requests = platform.completions.filter((x) => x.session === session)
+    assert.equal(requests.length, 6)
+    for (const { body } of requests) {
+      assert.deepEqual(body.tools.map((tool) => tool.function.name), ['mcp__zwrm__search_knowledge'])
+      assert.match(JSON.stringify(body.messages[0]), /Earlier draft/)
+    }
+    assert.deepEqual(texts(requests[0].body), ['user: /compact literal'])
+    assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['search_knowledge'])
+    const started = platform.of(session, 'turn.started')[0]
+    for (const type of ['turn.started', 'message.context', 'sdk.partial', 'sdk.assistant']) {
+      const events = platform.of(session, type)
+      assert.ok(events.length)
+      for (const event of events) {
+        assert.equal(event.turn_id, started.turn_id)
+        assert.equal(event.payload.message_id, 'spoken')
+        assert.equal(event.payload.source, 'voice')
+        assert.doesNotMatch(JSON.stringify(event.payload), /<voice>/)
+      }
+    }
+    assert.equal(platform.of(session, 'sdk.assistant').at(-1).payload.voice_brief, 'Make the report')
+    assert.equal(platform.of(session, 'sdk.result')[0].payload.result, 'That will take some time.')
+
+    platform.reply = (body) => body.messages.at(-1).role === 'tool' ? 'Done.' : { tool: 'mcp__zwrm__lookup' }
+    const work = { ...member, message_id: 'work', text: 'Look it up' }
+    assert.equal((await post('deferred-messages', work)).status, 202)
+    assert.equal((await post('deferred-messages', work)).body.duplicate, true)
+    if (mode === 'default') {
+      const question = await platform.wait('deferred permission', () => platform.of(session, 'permission.request')[1])
+      assert.equal(question.payload.tool_name, 'mcp__zwrm__lookup')
+      assert.equal((await post('interrupt-spoken', work)).body.interrupted, false)
+      await post('permissions/' + question.payload.request_id, { behavior: 'allow' })
+    }
+    await platform.idle(session, 2)
+    const deferred = platform.completions.at(-1).body
+    assert.ok(deferred.tools.some((tool) => tool.function.name === 'mcp__zwrm__lookup'))
+    assert.doesNotMatch(JSON.stringify(deferred.messages[0]), /Earlier draft|live spoken turn/)
+    assert.equal(platform.of(session, 'message.context')[1].payload.message_id, 'work')
+    assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['search_knowledge', 'lookup'])
+  })
+}
+
+test('a typed correction survives interrupting a spoken turn and a late stop cannot touch it', async (t) => {
+  const { call: c, host } = await startHost({ spare: 0 })
+  const before = platform.tools
+  t.after(async () => { platform.tools = before; await host.close() })
+  platform.tools = [...before, { ...before[0], name: 'search_knowledge' }]
+  const session = 'interrupt-voice'
+  const base = `/s/${session}/v1/sessions`
+  const post = (action, body) => c('POST', `${base}/${session}/${action}`, body)
+  const spec = platform.spec(session, { instructions_scope: 'member:alice', permission_mode: 'default' })
+  assert.equal((await c('POST', base, spec)).status, 201)
+  platform.reply = (body) => {
+    if (body.messages.at(-1).role === 'tool') return 'Done.'
+    return { tool: texts(body).at(-1).includes('correction') ? 'mcp__zwrm__lookup' : 'mcp__zwrm__search_knowledge' }
+  }
+  const member = { author: { id: 'alice' }, message_id: 'spoken', text: 'Find it' }
+  assert.equal((await post('interrupt-message', { message_id: 'late' })).body.interrupted, false)
+  assert.equal((await post('deferred-messages', { ...member, message_id: 'late' })).status, 409)
+  assert.equal((await post('spoken-messages', member)).status, 202)
+  await platform.wait('permission', () => platform.of(session, 'permission.request')[0])
+  assert.equal((await post('deferred-messages', { ...member, message_id: 'other' })).status, 409)
+  assert.equal((await post('messages', { text: 'typed correction', source: 'voice' })).body.held, true)
+  assert.equal((await post('interrupt-spoken', { message_id: 'other' })).body.interrupted, false)
+  assert.equal((await post('interrupt-spoken', member)).body.interrupted, true)
+  const question = await platform.wait('next question', () => platform.of(session, 'permission.request')[1])
+  assert.equal(question.payload.tool_name, 'mcp__zwrm__lookup')
+  assert.equal((await post('interrupt-spoken', member)).body.interrupted, false)
+  await post('permissions/' + question.payload.request_id, { behavior: 'allow' })
+  await platform.idle(session)
+  assert.deepEqual(platform.of(session, 'turn.completed').map((x) => x.payload.status), ['interrupted', 'completed'])
+  const messages = platform.of(session, 'message.context')
+  assert.equal(messages.length, 2)
+  assert.notEqual(messages[0].turn_id, messages[1].turn_id)
+  assert.equal(messages[1].payload.source, undefined)
+  assert.equal(messages[1].payload.text, 'typed correction')
+  assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['lookup'])
+})

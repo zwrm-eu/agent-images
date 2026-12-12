@@ -65,6 +65,7 @@ import {
 import { buildRunTools } from './pi-run-tools.mjs'
 import { platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
+import { SpokenText, spokenAssistant, spokenContext, spokenPrompt, spokenToolDenial, visibleText } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
 import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
@@ -249,6 +250,7 @@ export async function createPiDriver(s, spec, h) {
   // computer lie there as files the model has been shown.
   // A deep research (#2511) was the person's own wish, so its rounds don't ask.
   const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, RESEARCH_TOOL, ...(hosted ? HOSTED_READS : [])])
+  const spoken = () => s.isolatedInput?.origin.source === 'voice'
 
   // The gate extension is registered unconditionally and consults `mode` at
   // call time, so a mid-session mode switch applies to the next tool call —
@@ -261,6 +263,12 @@ export async function createPiDriver(s, spec, h) {
         // new pending prompt would wedge the wind-down forever, so deny
         // immediately (no permission.request — nobody is left to answer it).
         if (s.ending) return { block: true, reason: 'session ended' }
+        // Before every exemption, including tool_search, hosted file reads
+        // and full access. A permitted search still needs the ordinary gate.
+        if (spoken()) {
+          const denied = spokenToolDenial(ev.toolName)
+          if (denied) return denied
+        }
         // Tool policy (#1330) rules ahead of the permission mode: a blocked
         // tool is refused in EVERY mode, and a confirm verdict (destructive
         // zwrm subcommand) forces the permission prompt below even in
@@ -334,12 +342,17 @@ export async function createPiDriver(s, spec, h) {
       })
       // tool_search lists no servers, so the prompt names them.
       pi.on('before_agent_start', (event) => {
+        if (spoken()) {
+          const spreadsheet = !hosted && resourceLoader.getSkills().skills.some((skill) => skill.name === 'xlsx')
+          return spokenPrompt(event, s.isolatedInput.brief, spreadsheet)
+        }
         const sections = event.systemPromptOptions?.sections
         if (!sections) return
         const section = deferredToolsSection(deferredTools)
         if (section) sections[DEFERRED_TOOLS_SECTION] = section
         else delete sections[DEFERRED_TOOLS_SECTION]
       })
+      pi.on('context_with_system', (event) => spoken() ? spokenContext(event.messages) : undefined)
     },
   }
 
@@ -442,6 +455,9 @@ export async function createPiDriver(s, spec, h) {
   // produces no sdk.result), and a prompt rejection from the abort must not
   // fail the session.
   let abortGen = 0
+  let isolatedPrompt = null
+  let spokenText = new SpokenText()
+  let spokenPart = 0
   let turnEnds = 0
   // Per-cycle bookkeeping, stamped at agent_start.
   let cycleGen = 0
@@ -482,7 +498,7 @@ export async function createPiDriver(s, spec, h) {
     await h.syncToDisk()
     s.pusher.emit('sdk.result', resultPayload({
       subtype: s.lastResult.subtype,
-      resultText: turnError || lastAssistantText(messages),
+      resultText: turnError || (spoken() ? visibleText(lastAssistantText(messages)) : lastAssistantText(messages)),
       costUSD: cost,
       usage,
       numTurns: s.lastResult.num_turns,
@@ -556,6 +572,14 @@ export async function createPiDriver(s, spec, h) {
           break
         case 'message_update': {
           const p = partialPayload(ev.assistantMessageEvent)
+          if (p && spoken()) {
+            p.event.delta.text = spokenText.push(p.event.delta.text)
+            if (!p.event.delta.text) break
+            // Partials may be shed under pressure. A gap tells the speech
+            // adapter to wait for this message's durable text.
+            p.voice_part = ++spokenPart
+            Object.assign(p, s.isolatedInput.origin)
+          }
           if (p) s.pusher.emit('sdk.partial', p, { ephemeral: true })
           break
         }
@@ -564,6 +588,12 @@ export async function createPiDriver(s, spec, h) {
           if (ev.message?.role === 'user') setImmediate(saveProgress)
           if (ev.message?.role === 'assistant') {
             const payload = assistantPayload(ev.message)
+            if (spoken()) {
+              spokenText = new SpokenText()
+              spokenPart = 0
+              Object.assign(payload, s.isolatedInput.origin)
+              spokenAssistant(payload)
+            }
             // An errored call that produced no content at all has nothing
             // the timeline can render — it used to surface as a raw-JSON
             // fallback card (#1363). Drop it: the failure reaches the user
@@ -697,6 +727,25 @@ export async function createPiDriver(s, spec, h) {
 
     queueMessage(text) {
       if (closed || finished) return false
+      if (s.isolatedInput) {
+        if (!session.isIdle || isolatedPrompt) return false
+        const gen = abortGen
+        spokenText = new SpokenText()
+        spokenPart = 0
+        h.setState(s, 'working')
+        // Never use followUp here, or expand /skill and extension commands.
+        // abort() during pi's async auth preflight sees an idle session.
+        // Repeat it when this exact run starts, before the first request.
+        isolatedPrompt = session.prompt(text, {
+          expandPromptTemplates: false,
+          preflightResult: (status) => {
+            if (status === 'started' && gen !== abortGen) void session.abort()
+          },
+        }).catch((err) => {
+          if (gen === abortGen && !finished) chain(() => fail(err))
+        }).finally(() => { isolatedPrompt = null })
+        return true
+      }
       h.setState(s, 'working')
       doPrompt(text)
       return true
@@ -704,6 +753,7 @@ export async function createPiDriver(s, spec, h) {
 
     async interrupt() {
       abortGen++
+      const draining = isolatedPrompt
       // The SDK awaits extension handlers unconditionally — a pending gate
       // promise would deadlock abort()'s wait-for-idle. Cancel them first
       // (emits the same permission.decision cancel events as claude's
@@ -711,6 +761,10 @@ export async function createPiDriver(s, spec, h) {
       h.cancelPendingPermissions(s, 'interrupted')
       try {
         await session.abort()
+        if (draining) {
+          await draining
+          await serial
+        }
       } catch (err) {
         h.log(`pi interrupt failed: ${err?.message || err}`)
       }

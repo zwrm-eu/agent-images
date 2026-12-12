@@ -90,11 +90,11 @@ export class EventPusher {
     this.changedFiles = new ChangedFileTracker()
   }
 
-  beginTurn(harness) {
+  beginTurn(harness, origin) {
     const wasDraining = this.turns.drainingTurnId !== null
     const started = this.turns.begin(harness)
     if (started && !wasDraining) this.changedFiles.reset()
-    if (started) this.emit('turn.started', started.payload, { turnId: started.turnId })
+    if (started) this.emit('turn.started', { ...started.payload, ...origin }, { turnId: started.turnId })
     return this.turns.activeTurnId
   }
 
