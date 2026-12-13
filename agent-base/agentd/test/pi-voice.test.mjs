@@ -1,15 +1,90 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { SpokenText, spokenAssistant, spokenContext, spokenToolDenial } from '../drivers/pi-voice.mjs'
+import { SpokenText, prepareSpokenTool, spokenAssistant, spokenContext, spokenPrompt } from '../drivers/pi-voice.mjs'
+
+const delegate = 'mcp__zwrm__delegate'
+const status = 'mcp__zwrm__task_status'
+const searches = ['mcp__zwrm__search_knowledge', 'mcp__zwrm__web_search', 'mcp__zwrm__web_fetch', 'mcp__zwrm__list_agents']
 
 test('spoken policy blocks native, discovered and unknown tools before permission mode', () => {
-  const hidden = ['bash', 'read', 'write', 'edit', 'tool_search', 'wait_for_task', 'mcp__device__screenshot', 'mcp__office__send', 'mcp__zwrm__delegate', 'mcp__zwrm__search_knowledge_extra', 'new_tool']
-  const knowledge = 'mcp__zwrm__search_knowledge'
-  for (const name of hidden) assert.equal(spokenToolDenial(name).block, true)
-  assert.equal(spokenToolDenial(knowledge), undefined)
-  const messages = [{ role: 'system', toolsAdded: [...hidden, knowledge].map((name) => ({ name })) }]
-  assert.deepEqual(spokenContext(messages).messages[0].toolsAdded, [{ name: knowledge }])
-  assert.equal(messages[0].toolsAdded.length, hidden.length + 1)
+  const hidden = [
+    'bash', 'read', 'write', 'edit', 'tool_search', 'wait_for_task', 'mcp__device__screenshot', 'mcp__office__send',
+    'mcp__zwrm__delegate_task', 'mcp__zwrm__task_cancel', 'mcp__zwrm__answer_task_question', 'mcp__zwrm__research',
+    'mcp__zwrm__search_knowledge_extra', 'mcp__other__web_search', 'new_tool',
+  ]
+  for (const name of hidden) assert.equal(prepareSpokenTool(name, {}).block, true)
+  for (const name of searches) assert.equal(prepareSpokenTool(name, {}), undefined)
+  const tools = [...hidden, ...searches].map((name) => ({ name }))
+  const messages = [{ role: 'system', toolsAdded: tools, toolsRemoved: tools }]
+  const [voice] = spokenContext(messages).messages
+  for (const list of [voice.toolsAdded, voice.toolsRemoved]) assert.deepEqual(list.map((t) => t.name), searches)
+  assert.equal(messages[0].toolsAdded.length, hidden.length + searches.length)
+})
+
+test('spoken task declarations expose only live parameters and preserve the original schemas', () => {
+  const agent = { type: 'string', description: 'Name' }
+  const brief = { type: 'string' }
+  const toolsAdded = [
+    { name: delegate, description: 'Attach files', parameters: { properties: { agent, brief, key: {}, files: {}, follows: {} } } },
+    { name: status, description: 'Copy files', parameters: { properties: { id: {} } } },
+  ]
+  const original = structuredClone(toolsAdded)
+  const [ask, list] = spokenContext([{ role: 'system', toolsAdded }]).messages[0].toolsAdded
+  assert.deepEqual(ask.parameters.properties, { agent, brief })
+  assert.deepEqual(ask.parameters.required, ['agent', 'brief'])
+  assert.deepEqual(list.parameters.properties, {})
+  for (const tool of [ask, list]) {
+    assert.equal(tool.parameters.additionalProperties, false)
+    assert.doesNotMatch(tool.description, /files/)
+  }
+  assert.deepEqual(toolsAdded, original)
+})
+
+test('live handoffs require app approval and pin the same key across retries and permission edits', () => {
+  const task = { agent: 'editor', brief: 'Check the title' }
+  for (const input of [{ ...task }, { ...task, key: 'other' }]) {
+    assert.deepEqual(prepareSpokenTool(delegate, input, 'first'), { confirm: true })
+    assert.deepEqual(input, { ...task, key: 'voice:first' })
+    prepareSpokenTool(delegate, input, 'second')
+    assert.equal(input.key, 'voice:second')
+  }
+  assert.equal(prepareSpokenTool(delegate, task).block, true)
+  for (const patch of [
+    { files: ['x'] }, { Files: [] }, { follows: 'abc' }, { FOLLOWS: 'abc' }, { other: true },
+    { brief: ' ' }, { agent: '' }, { brief: {} }, { agent: 123 },
+  ]) assert.equal(prepareSpokenTool(delegate, { ...task, ...patch }, 'first').block, true)
+  assert.equal(prepareSpokenTool(status, {}), undefined)
+  for (const input of [null, [], { id: '123' }, { ID: '123' }, { extra: '' }]) {
+    assert.equal(prepareSpokenTool(status, input).block, true)
+  }
+})
+
+test('the spoken prompt describes available tools and restores the ordinary tool list', () => {
+  const selectedTools = ['bash', 'mcp__zwrm__web_search', delegate]
+  const event = {
+    systemPromptOptions: { selectedTools },
+    get systemPrompt() { return this.systemPromptOptions.selectedTools.join(',') },
+  }
+  const { systemPrompt } = spokenPrompt(event)
+  assert.match(systemPrompt, /^mcp__zwrm__web_search,mcp__zwrm__delegate/)
+  assert.match(systemPrompt, /one handoff per utterance/)
+  assert.doesNotMatch(systemPrompt, /task_status|list_agents/)
+  assert.equal(event.systemPromptOptions.selectedTools, selectedTools)
+  event.systemPromptOptions.selectedTools = ['bash']
+  assert.doesNotMatch(spokenPrompt(event).systemPrompt, /web_search|public facts|handoff|task_status|list_agents/)
+})
+
+test('a delegation attempt suppresses after-call work for this utterance only', () => {
+  const turn = {}
+  spokenAssistant({ message: { content: [{ type: 'tool_use', name: delegate }], stop_reason: 'toolUse' } }, turn)
+  const reply = () => ({ message: { content: [{ type: 'text', text: 'Hello <voice>{"brief":"Repeat"}</voice>' }], stop_reason: 'stop' } })
+  const same = reply()
+  spokenAssistant(same, turn)
+  assert.equal(same.message.content[0].text, 'Hello')
+  assert.equal(same.voice_brief, undefined)
+  const next = reply()
+  spokenAssistant(next, {})
+  assert.equal(next.voice_brief, 'Repeat')
 })
 
 test('the proposal is private even across arbitrary stream boundaries', () => {

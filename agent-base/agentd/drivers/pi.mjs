@@ -65,7 +65,7 @@ import {
 import { buildRunTools } from './pi-run-tools.mjs'
 import { platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
-import { SpokenText, spokenAssistant, spokenContext, spokenPrompt, spokenToolDenial, visibleText } from './pi-voice.mjs'
+import { SpokenText, prepareSpokenTool, spokenAssistant, spokenContext, spokenPrompt, visibleText } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
 import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
@@ -264,23 +264,23 @@ export async function createPiDriver(s, spec, h) {
         // immediately (no permission.request — nobody is left to answer it).
         if (s.ending) return { block: true, reason: 'session ended' }
         // Before every exemption, including tool_search, hosted file reads
-        // and full access. A permitted search still needs the ordinary gate.
-        if (spoken()) {
-          const denied = spokenToolDenial(ev.toolName)
-          if (denied) return denied
-        }
+        // and full access. Live delegation starts independent work and
+        // always needs the member's approval, even under auto-approve.
+        const voice = spoken() ? s.isolatedInput.origin : null
+        const liveVerdict = voice && prepareSpokenTool(ev.toolName, ev.input, voice.message_id)
+        if (liveVerdict?.block) return liveVerdict
         // Tool policy (#1330) rules ahead of the permission mode: a blocked
         // tool is refused in EVERY mode, and a confirm verdict (destructive
         // zwrm subcommand) forces the permission prompt below even in
         // bypassPermissions / auto-approve. Unattended runs have nobody to
         // answer a prompt, so the evaluator downgrades confirm to a block
         // there instead of wedging the turn.
-        let forceConfirm = false
+        let forceConfirm = Boolean(liveVerdict?.confirm)
         if (spec.tool_policy) {
           const verdict = evaluateToolPolicy(spec.tool_policy, ev.toolName, ev.input,
             { interactive: Boolean(spec.interactive) })
           if (verdict.block) return { block: true, reason: verdict.reason }
-          forceConfirm = Boolean(verdict.confirm)
+          forceConfirm ||= Boolean(verdict.confirm)
         }
         if (platformTools.has(ev.toolName) && !forceConfirm) return undefined
         if (mode === 'bypassPermissions' && !forceConfirm && !h.isEscalatedTool(ev.toolName, spec.escalate_servers)) return undefined
@@ -308,6 +308,10 @@ export async function createPiDriver(s, spec, h) {
           // p.input, which aliases ev.input — deleting before copying would
           // wipe the approved tool's arguments (review finding).
           if (decision.updatedInput && typeof decision.updatedInput === 'object') {
+            if (voice) {
+              const checked = prepareSpokenTool(ev.toolName, decision.updatedInput, voice.message_id)
+              if (checked?.block) return checked
+            }
             const next = { ...decision.updatedInput }
             for (const k of Object.keys(ev.input)) delete ev.input[k]
             Object.assign(ev.input, next)
@@ -592,7 +596,7 @@ export async function createPiDriver(s, spec, h) {
               spokenText = new SpokenText()
               spokenPart = 0
               Object.assign(payload, s.isolatedInput.origin)
-              spokenAssistant(payload)
+              spokenAssistant(payload, s.isolatedInput)
             }
             // An errored call that produced no content at all has nothing
             // the timeline can render — it used to surface as a raw-JSON

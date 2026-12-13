@@ -471,7 +471,7 @@ test('a process that refuses its session says why, and a new create for it gets 
 })
 
 for (const mode of ['default', 'bypassPermissions']) {
-  test(`spoken pi turns expose and execute only knowledge search and preserve ${mode}`, async (t) => {
+  test(`spoken pi turns without web or task tools expose only knowledge search and preserve ${mode}`, async (t) => {
     const { call: c, host } = await startHost({ spare: 0 })
     const session = 'voice-' + mode
     const base = `/s/${session}/v1/sessions`
@@ -536,6 +536,74 @@ for (const mode of ['default', 'bypassPermissions']) {
     assert.doesNotMatch(JSON.stringify(deferred.messages[0]), /Earlier draft|live spoken turn/)
     assert.equal(platform.of(session, 'message.context')[1].payload.message_id, 'work')
     assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['search_knowledge', 'lookup'])
+  })
+}
+
+for (const mode of ['default', 'bypassPermissions']) {
+  test(`spoken web and task tools respect ${mode} and require approval for handoff`, async (t) => {
+    const { call: c, host } = await startHost({ spare: 0 })
+    const session = 'live-tools-' + mode
+    const base = `/s/${session}/v1/sessions`
+    const post = (action, body) => c('POST', `${base}/${session}/${action}`, body)
+    const before = platform.tools
+    t.after(async () => { platform.tools = before; await host.close() })
+    const live = ['web_search', 'web_fetch', 'list_agents', 'delegate', 'task_status']
+    const properties = {
+      web_search: { query: { type: 'string' } }, web_fetch: { url: { type: 'string' } },
+      delegate: { agent: { type: 'string' }, brief: { type: 'string' }, key: { type: 'string' }, files: { type: 'array', items: { type: 'string' } }, follows: { type: 'string' } },
+      task_status: { id: { type: 'string' } },
+    }
+    platform.tools = [...live, 'task_cancel', 'answer_task_question'].map((name) => ({
+      name, description: name, inputSchema: { type: 'object', properties: properties[name] || {} },
+    }))
+    const spec = platform.spec(session, { permission_mode: mode, auto_approve: mode === 'bypassPermissions', instructions_scope: 'member:alice;instructions:2' })
+    assert.equal((await c('POST', base, spec)).status, 201)
+    const member = { author: { id: 'alice' }, message_id: 'handoff', text: 'Check the web and ask Heidi to summarize.' }
+    const brief = { agent: 'heidi', brief: 'Summarize public prices.' }
+    const calls = [
+      ['web_search', { query: 'prices' }], ['web_fetch', { url: 'https://example.org/' }],
+      ['list_agents'], ['delegate', brief], ['task_status'], ['task_cancel'], ['answer_task_question'],
+      ['delegate', { ...brief, files: ['private.txt'] }], ['task_status', { id: 'task_42' }],
+    ]
+    platform.reply = () => {
+      if (!calls.length) return 'Check the task in chat. <voice>{"brief":"Repeat handoff"}</voice>'
+      const [name, args] = calls.shift()
+      return { tool: 'mcp__zwrm__' + name, args }
+    }
+    const executed = () => platform.toolCalls.filter((x) => x.session === session)
+    const permissions = () => platform.of(session, 'permission.request')
+    assert.equal((await post('spoken-messages', member)).status, 202)
+    const expected = mode === 'default' ? live : ['delegate']
+    for (const [i, name] of expected.entries()) {
+      const q = await platform.wait(name, () => permissions()[i]?.payload)
+      assert.equal(q.tool_name, 'mcp__zwrm__' + name)
+      assert.deepEqual(executed().map((x) => x.name), live.slice(0, live.indexOf(name)))
+      if (name === 'delegate') assert.deepEqual(q.input, { ...brief, key: 'voice:handoff' })
+      assert.equal((await post('permissions/' + q.request_id, { behavior: 'allow' })).status, 200)
+    }
+    await platform.idle(session)
+    assert.equal(permissions().length, expected.length)
+    assert.deepEqual(executed().map((x) => x.name), live)
+    assert.deepEqual(executed()[3].arguments, { ...brief, key: 'voice:handoff' })
+    const request = platform.completions.find((x) => x.session === session).body
+    const tools = request.tools.map((tool) => tool.function)
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), live.map((name) => 'mcp__zwrm__' + name).sort())
+    assert.deepEqual(Object.keys(tools.find((tool) => tool.name.endsWith('__delegate')).parameters.properties).sort(), ['agent', 'brief'])
+    assert.equal(platform.of(session, 'sdk.assistant').at(-1).payload.voice_brief, undefined)
+
+    // Edited approval input cannot smuggle files into a live task.
+    platform.reply = (body) => body.messages.at(-1).role === 'tool' ? 'Done.' : { tool: 'mcp__zwrm__delegate', args: brief }
+    assert.equal((await post('spoken-messages', { ...member, message_id: 'edited' })).status, 202)
+    const q = await platform.wait('edited', () => permissions()[expected.length]?.payload)
+    await post('permissions/' + q.request_id, { behavior: 'allow', updated_input: { ...brief, files: ['private.txt'] } })
+    await platform.idle(session, 2)
+    assert.deepEqual(executed().map((x) => x.name), live)
+
+    assert.equal((await post('spoken-messages', { ...member, message_id: 'denied' })).status, 202)
+    const denied = await platform.wait('denied', () => permissions()[expected.length + 1]?.payload)
+    assert.equal((await post('permissions/' + denied.request_id, { behavior: 'deny' })).status, 200)
+    await platform.idle(session, 3)
+    assert.deepEqual(executed().map((x) => x.name), live)
   })
 }
 
