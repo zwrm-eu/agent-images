@@ -92,6 +92,8 @@ const TOOL_SEARCH_MAX_LIMIT = 8
 // accepts slugs only — the vendor's own id (Qwen/Qwen3-235B-A22B-Instruct-2507)
 // would 404 as an unknown model.
 const DEFAULT_PI_MODEL = 'qwen/qwen3-235b-instruct'
+const SPOKEN_MODEL = 'anthropic/claude-haiku-5-5'
+const AFTER_CALL_MODEL = 'zwrm/auto'
 
 // The permission modes this harness can host. Exported so the server's driver
 // registry (drivers/registry.mjs) can enforce the same set at session create
@@ -199,8 +201,7 @@ export async function createPiDriver(s, spec, h) {
   }
 
   // The providers + catalog come from the platform-seeded
-  // ~/.pi/agent/models.json (#1075) — pi is EU-models-only; Anthropic
-  // models are claude-harness-exclusive.
+  // ~/.pi/agent/models.json (#1075). The gateway applies the org's policy.
   //
   // The provider follows the MODEL (#1142): the catalog spans vendors, and the
   // same file names the owner of each model id. A hardcoded provider sends a
@@ -460,6 +461,42 @@ export async function createPiDriver(s, spec, h) {
   // fail the session.
   let abortGen = 0
   let isolatedPrompt = null
+  let savedModel = null
+
+  // The SDK uses this selection for preflight, compaction, retries and every
+  // model call after a tool. session.setModel would also persist a selection
+  // in the chat. Keep the override in memory for just the isolated input.
+  function selectTurnModel() {
+    const live = spoken()
+    const id = live ? SPOKEN_MODEL : AFTER_CALL_MODEL
+    const provider = providerForModel(agentDir, id)
+    const model = provider && modelRuntime.getModel(provider, id)
+    if (!model) {
+      throw Object.assign(new Error(`model ${id} is missing from this computer's catalog; restart the workspace VM`), { status: 400 })
+    }
+    const selected = { ...model }
+    if (spec.gateway_url) selected.baseUrl = spec.gateway_url
+    if (live) {
+      // Map effort on the temporary model, including compaction requests.
+      // Omitting it enables adaptive thinking on Bedrock. Changing the SDK's
+      // thinking level would persist it when the chat resumes.
+      selected.thinkingLevelMap = {
+        off: 'none', minimal: 'none', low: 'none', medium: 'none', high: 'none', xhigh: 'none', max: 'none',
+      }
+    }
+    savedModel = session.model
+    session.agent.state.model = selected
+  }
+
+  function idle() {
+    // setState can synchronously replay typed input held during speech.
+    if (savedModel) {
+      session.agent.state.model = savedModel
+      savedModel = null
+    }
+    h.setState(s, 'idle')
+  }
+
   let spokenText = new SpokenText()
   let spokenPart = 0
   let turnEnds = 0
@@ -511,7 +548,7 @@ export async function createPiDriver(s, spec, h) {
     // Context usage (#1553): the last assistant call's request size (its
     // input plus cache reads/writes plus output) against the model's window.
     const last = (messages || []).findLast((m) => m?.role === 'assistant' && m.usage)
-    const contextUsage = last ? contextUsagePayload(contextTokensFromUsage(usagePayload(last.usage)), resolved.model?.contextWindow) : null
+    const contextUsage = last ? contextUsagePayload(contextTokensFromUsage(usagePayload(last.usage)), session.model?.contextWindow) : null
     if (contextUsage) s.pusher.emit('context.usage', contextUsage, { turnId: null })
   }
 
@@ -534,7 +571,7 @@ export async function createPiDriver(s, spec, h) {
     bridgeClosed = bridge.close()
     try { session.dispose() } catch {}
     h.log(`pi session ${s.id} failed: ${err?.stack || err}`)
-    const c = classifyPiError(err, piProvider)
+    const c = classifyPiError(err, session.model?.provider ?? piProvider)
     await h.syncToDisk()
     // Failing on its way out of a set-up change, it is out all the same.
     if (retiring) return retiring.resolve()
@@ -555,7 +592,7 @@ export async function createPiDriver(s, spec, h) {
   // left, against the model's window, so the reading drops at once rather
   // than at the next turn's end.
   function emitCompactedUsage(result) {
-    const usage = contextUsagePayload(result?.estimatedTokensAfter, resolved.model?.contextWindow)
+    const usage = contextUsagePayload(result?.estimatedTokensAfter, session.model?.contextWindow)
     if (usage) s.pusher.emit('context.usage', usage, { turnId: null })
   }
 
@@ -636,7 +673,7 @@ export async function createPiDriver(s, spec, h) {
             // A message taken while the result was being saved has started a
             // run of its own by now, which reports idle itself.
             if (!session.isIdle) return
-            h.setState(s, 'idle')
+            idle()
           })
           break
         case 'compaction_end': {
@@ -733,6 +770,7 @@ export async function createPiDriver(s, spec, h) {
       if (closed || finished) return false
       if (s.isolatedInput) {
         if (!session.isIdle || isolatedPrompt) return false
+        selectTurnModel()
         const gen = abortGen
         spokenText = new SpokenText()
         spokenPart = 0
@@ -773,7 +811,7 @@ export async function createPiDriver(s, spec, h) {
         h.log(`pi interrupt failed: ${err?.message || err}`)
       }
       await h.syncToDisk()
-      if (!finished && session.isIdle) h.setState(s, 'idle')
+      if (!finished && session.isIdle) idle()
     },
 
     async setPermissionMode(newMode) {

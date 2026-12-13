@@ -45,7 +45,9 @@ async function call(port, method, path, body, token) {
 }
 
 const say = (c, session, text) => c('POST', `/s/${session}/v1/sessions/${session}/messages`, { text })
-const texts = (body) => body.messages.filter((m) => m.role !== 'system').map((m) => `${m.role}: ${typeof m.content === 'string' ? m.content : (m.content || []).map((c) => c.text).join('')}`)
+const texts = (body) => body.messages
+  .filter((m) => m.role !== 'system' && m.role !== 'developer')
+  .map((m) => `${m.role}: ${typeof m.content === 'string' ? m.content : (m.content || []).map((c) => c.text).join('')}`)
 
 test('a conversation is answered, its process ends, and the next message goes on in a new one', async () => {
   const { host, call: c } = await startHost({ idle_seconds: 1 })
@@ -470,8 +472,110 @@ test('a process that refuses its session says why, and a new create for it gets 
   assert.equal(platform.of('refused', 'sdk.result')[0].payload.result, 'Started after all.')
 })
 
+// Match the gateway's provider groups while keeping the chat on a third model.
+function voiceSpec(session, options) {
+  const spec = platform.spec(session, options)
+  const catalog = JSON.parse(spec.hosted.pi_models)
+  const provider = catalog.providers.zwrm
+  const model = { ...provider.models[0], reasoning: true }
+  const compat = { supportsDeveloperRole: true, supportsReasoningEffort: true }
+  catalog.providers['zwrm-test'] = { ...provider, compat, models: [model] }
+  catalog.providers['zwrm-bedrock'] = {
+    ...provider, compat,
+    models: [{ ...model, id: 'anthropic/claude-haiku-5-5', name: 'Claude Haiku 5.5', contextWindow: 1_000_000 }],
+  }
+  catalog.providers.zwrm = {
+    ...provider, compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
+    models: [{ ...model, id: 'zwrm/auto', name: 'ZWRM Auto', contextWindow: 128_000 }],
+  }
+  spec.hosted.pi_models = JSON.stringify(catalog)
+  return spec
+}
+
+test('resuming immediately after a spoken turn preserves the default effort of the chat', async (t) => {
+  const { call: c, host } = await startHost({ spare: 0, idle_seconds: 1 })
+  t.after(() => host.close())
+  const session = 'voice-resume'
+  const base = `/s/${session}/v1/sessions`
+  const spec = voiceSpec(session, { instructions_scope: 'member:alice' })
+  platform.reply = () => 'Here.'
+  assert.equal((await c('POST', base, spec)).status, 201)
+  await say(c, session, 'Before the call')
+  await platform.idle(session)
+  const before = platform.completions.at(-1).body
+  assert.ok(before.reasoning_effort && before.reasoning_effort !== 'none')
+
+  const member = { author: { id: 'alice' }, message_id: 'spoken', text: 'Are you there?' }
+  assert.equal((await c('POST', `${base}/${session}/spoken-messages`, member)).status, 202)
+  await platform.idle(session, 2)
+  assert.equal(platform.completions.at(-1).body.reasoning_effort, 'none')
+  await platform.wait('the process to end', () => host.sessions.size === 0)
+
+  const last = Math.max(...platform.events.get(session).map((e) => e.seq))
+  const hosted = { ...spec.hosted, continued: true, start_seq: last + 1000 }
+  assert.equal((await c('POST', base, { ...spec, resume_sdk_session_id: 'transcript', hosted })).status, 201)
+  await say(c, session, 'After the call')
+  await platform.idle(session, 3)
+  const after = platform.completions.at(-1).body
+  assert.ok(texts(after).includes('user: Are you there?'))
+  assert.equal(after.model, spec.model)
+  assert.equal(after.reasoning_effort, before.reasoning_effort)
+})
+
+test('automatic compaction during speech also uses Haiku without extra reasoning', async (t) => {
+  const { call: c, host } = await startHost({ spare: 0 })
+  t.after(() => host.close())
+  const session = 'voice-compact'
+  const base = `/s/${session}/v1/sessions`
+  const spec = voiceSpec(session, { instructions_scope: 'member:alice', effort: 'high' })
+  // Force the SDK to summarize the previous exchange before answering.
+  t.after(() => { delete platform.promptTokens })
+  const catalog = JSON.parse(spec.hosted.pi_models)
+  catalog.providers['zwrm-bedrock'].models[0].contextWindow = 40_000
+  spec.hosted.pi_models = JSON.stringify(catalog)
+  platform.reply = () => 'Here.'
+  assert.equal((await c('POST', base, spec)).status, 201)
+  await say(c, session, 'Before the call')
+  await platform.idle(session)
+  platform.promptTokens = 30_000
+  await say(c, session, 'a'.repeat(100_000))
+  await platform.idle(session, 2)
+  delete platform.promptTokens
+  const member = { author: { id: 'alice' }, message_id: 'spoken', text: 'What did I say?' }
+  assert.equal((await c('POST', `${base}/${session}/spoken-messages`, member)).status, 202)
+  await platform.idle(session, 3)
+  const requests = platform.completions.filter((x) => x.session === session).slice(2)
+  assert.ok(requests.length >= 2)
+  assert.ok(platform.of(session, 'context.compacted').length)
+  for (const { body } of requests) {
+    assert.equal(body.model, 'anthropic/claude-haiku-5-5')
+    assert.equal(body.reasoning_effort, 'none')
+  }
+})
+
+test('a missing spoken model rejects the message without starting a turn or blocking typed input', async (t) => {
+  const { call: c, host } = await startHost({ spare: 0 })
+  t.after(() => host.close())
+  const session = 'voice-missing'
+  const base = `/s/${session}/v1/sessions`
+  const spec = platform.spec(session, { instructions_scope: 'member:alice' })
+  assert.equal((await c('POST', base, spec)).status, 201)
+  platform.reply = () => 'Here.'
+  const member = { author: { id: 'alice' }, message_id: 'spoken', text: 'Are you there?' }
+  const response = await c('POST', `${base}/${session}/spoken-messages`, member)
+  assert.equal(response.status, 400)
+  assert.match(response.body.error, /anthropic\/claude-haiku-5-5/)
+  assert.equal((await say(c, session, 'Typed instead')).status, 202)
+  await platform.idle(session)
+  assert.equal(platform.of(session, 'turn.started').length, 1)
+  assert.deepEqual(platform.of(session, 'message.context').map((x) => x.payload.text), ['Typed instead'])
+  const requests = platform.completions.filter((x) => x.session === session)
+  assert.deepEqual(requests.map((x) => x.body.model), [spec.model])
+  assert.deepEqual(texts(requests[0].body), ['user: Typed instead'])
+})
+
 for (const mode of ['default', 'bypassPermissions']) {
-  test(`spoken pi turns without web or task tools expose only knowledge search and preserve ${mode}`, async (t) => {
+  test(`spoken pi turns use Haiku with only knowledge search and deferred work uses Auto under ${mode}`, async (t) => {
     const { call: c, host } = await startHost({ spare: 0 })
     const session = 'voice-' + mode
     const base = `/s/${session}/v1/sessions`
@@ -482,7 +586,7 @@ for (const mode of ['default', 'bypassPermissions']) {
     platform.tools = ['lookup', 'search_knowledge', 'read_skill', 'read_file', 'delegate_task'].map((name) => ({
       name, description: name, inputSchema: { type: 'object', properties: {} },
     }))
-    const spec = platform.spec(session, { permission_mode: mode, instructions_scope: 'member:alice;instructions:2' })
+    const spec = voiceSpec(session, { effort: 'high', permission_mode: mode, instructions_scope: 'member:alice;instructions:2' })
     assert.equal((await c('POST', base, spec)).status, 201)
     const calls = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_file', 'mcp__zwrm__delegate_task', 'mcp__zwrm__lookup', 'mcp__zwrm__search_knowledge']
     platform.reply = () => calls.length ? { tool: calls.shift() } : 'That will take some time. <voice>{"brief":"Make the report"}</voice>'
@@ -501,6 +605,8 @@ for (const mode of ['default', 'bypassPermissions']) {
     const requests = platform.completions.filter((x) => x.session === session)
     assert.equal(requests.length, 6)
     for (const { body } of requests) {
+      assert.equal(body.model, 'anthropic/claude-haiku-5-5')
+      assert.equal(body.reasoning_effort, 'none')
       assert.deepEqual(body.tools.map((tool) => tool.function.name), ['mcp__zwrm__search_knowledge'])
       assert.match(JSON.stringify(body.messages[0]), /Earlier draft/)
     }
@@ -531,11 +637,24 @@ for (const mode of ['default', 'bypassPermissions']) {
       await post('permissions/' + question.payload.request_id, { behavior: 'allow' })
     }
     await platform.idle(session, 2)
-    const deferred = platform.completions.at(-1).body
+    const workRequests = platform.completions.filter((x) => x.session === session).slice(requests.length)
+    assert.deepEqual(workRequests.map((x) => x.body.model), ['zwrm/auto', 'zwrm/auto'])
+    for (const { body } of workRequests) assert.equal(body.reasoning_effort, undefined)
+    const deferred = workRequests.at(-1).body
+    assert.ok(texts(deferred).includes('user: /compact literal'))
     assert.ok(deferred.tools.some((tool) => tool.function.name === 'mcp__zwrm__lookup'))
     assert.doesNotMatch(JSON.stringify(deferred.messages[0]), /Earlier draft|live spoken turn/)
     assert.equal(platform.of(session, 'message.context')[1].payload.message_id, 'work')
     assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['search_knowledge', 'lookup'])
+
+    platform.reply = () => 'Here it is.'
+    assert.equal((await post('messages', { text: 'Show me the result.' })).status, 202)
+    await platform.idle(session, 3)
+    const typed = platform.completions.at(-1).body
+    assert.equal(typed.model, spec.model)
+    assert.equal(typed.reasoning_effort, spec.effort)
+    assert.ok(texts(typed).includes('user: Look it up'))
+    assert.deepEqual(platform.of(session, 'context.usage').map((x) => x.payload.window), [1_000_000, 128_000, 100_000])
   })
 }
 
@@ -556,7 +675,7 @@ for (const mode of ['default', 'bypassPermissions']) {
     platform.tools = [...live, 'task_cancel', 'answer_task_question'].map((name) => ({
       name, description: name, inputSchema: { type: 'object', properties: properties[name] || {} },
     }))
-    const spec = platform.spec(session, { permission_mode: mode, auto_approve: mode === 'bypassPermissions', instructions_scope: 'member:alice;instructions:2' })
+    const spec = voiceSpec(session, { permission_mode: mode, auto_approve: mode === 'bypassPermissions', instructions_scope: 'member:alice;instructions:2' })
     assert.equal((await c('POST', base, spec)).status, 201)
     const member = { author: { id: 'alice' }, message_id: 'handoff', text: 'Check the web and ask Heidi to summarize.' }
     const brief = { agent: 'heidi', brief: 'Summarize public prices.' }
@@ -615,7 +734,7 @@ test('a typed correction survives interrupting a spoken turn and a late stop can
   const session = 'interrupt-voice'
   const base = `/s/${session}/v1/sessions`
   const post = (action, body) => c('POST', `${base}/${session}/${action}`, body)
-  const spec = platform.spec(session, { instructions_scope: 'member:alice', permission_mode: 'default' })
+  const spec = voiceSpec(session, { effort: 'high', instructions_scope: 'member:alice', permission_mode: 'default' })
   assert.equal((await c('POST', base, spec)).status, 201)
   platform.reply = (body) => {
     if (body.messages.at(-1).role === 'tool') return 'Done.'
@@ -641,5 +760,8 @@ test('a typed correction survives interrupting a spoken turn and a late stop can
   assert.notEqual(messages[0].turn_id, messages[1].turn_id)
   assert.equal(messages[1].payload.source, undefined)
   assert.equal(messages[1].payload.text, 'typed correction')
+  assert.deepEqual(platform.completions.filter((x) => x.session === session).map(({ body }) => [body.model, body.reasoning_effort]), [
+    ['anthropic/claude-haiku-5-5', 'none'], [spec.model, spec.effort], [spec.model, spec.effort],
+  ])
   assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['lookup'])
 })

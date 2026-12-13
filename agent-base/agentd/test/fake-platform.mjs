@@ -142,7 +142,8 @@ export class FakePlatform {
         res.write(chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `call_${this.completions.length}`, type: 'function', function: { name: answer.tool, arguments: JSON.stringify(answer.args || {}) } }] }))
         res.write(chunk({}, 'tool_calls'))
       }
-      res.write(chunk(null, null, { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }))
+      const promptTokens = this.promptTokens ?? 100
+      res.write(chunk(null, null, { prompt_tokens: promptTokens, completion_tokens: 10, total_tokens: promptTokens + 10 }))
       return res.end('data: [DONE]\n\n')
     }
     json(404, { error: `no route ${url.pathname}` })

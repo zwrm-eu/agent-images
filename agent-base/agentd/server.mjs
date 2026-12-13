@@ -1130,8 +1130,14 @@ async function handleMessage(req, res, s, source = '') {
   const prompt = pendingCount > 0
     ? `${prepared.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
     : prepared.prompt
-  if (isDone(s) || !s.driver.queueMessage(prompt)) {
-    if (source) s.isolatedInput = null
+  let accepted = false
+  try {
+    accepted = !isDone(s) && s.driver.queueMessage(prompt)
+  } finally {
+    // Model resolution may reject an isolated turn before it starts.
+    if (source && !accepted) s.isolatedInput = null
+  }
+  if (!accepted) {
     return send(res, 409, { error: 'session is not accepting messages', state: s.state })
   }
   if (pendingCount > 0) s.pendingContexts.splice(0, pendingCount)
