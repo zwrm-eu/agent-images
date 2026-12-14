@@ -18,6 +18,7 @@ export class FakePlatform {
     this.completions = [] // { session, body }
     this.identities = [] // sessions asked for
     this.toolCalls = []
+    this.serverTools = new Map() // MCP path -> tools, for sessions with multiple servers
     this.requests = [] // { method, url, headers }
     this.refuse = new Set() // sessions whose identity is refused
     // reply(body) -> string | { tool, args } | Promise of either
@@ -117,10 +118,10 @@ export class FakePlatform {
       if (this.saveFails?.(session)) return res.destroy()
       return json(200, {})
     }
-    if (url.pathname.startsWith('/mcp/')) {
+    if (url.pathname.startsWith('/mcp/') || this.serverTools.has(url.pathname)) {
       if (req.method !== 'POST') return json(405, {})
       if (body.method === 'initialize') return json(200, { jsonrpc: '2.0', id: body.id, result: { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'zwrm', version: '1' } } })
-      if (body.method === 'tools/list') return json(200, { jsonrpc: '2.0', id: body.id, result: { tools: this.tools } })
+      if (body.method === 'tools/list') return json(200, { jsonrpc: '2.0', id: body.id, result: { tools: this.serverTools.get(url.pathname) ?? this.tools } })
       if (body.method === 'tools/call') {
         this.toolCalls.push({ session, ...body.params })
         const content = this.toolResult?.(body.params, session) || [{ type: 'text', text: `looked up for ${session}` }]

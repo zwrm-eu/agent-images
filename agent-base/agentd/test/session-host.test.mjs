@@ -730,6 +730,100 @@ for (const mode of ['default', 'bypassPermissions']) {
   })
 }
 
+for (const mode of ['default', 'bypassPermissions']) {
+  test(`spoken connector calls follow ${mode} and per-tool approval rules`, async (t) => {
+    const { call: c, host } = await startHost({ spare: 0 })
+    const session = 'voice-apps-' + mode
+    const base = `/s/${session}/v1/sessions`
+    const post = (action, body) => c('POST', `${base}/${session}/${action}`, body)
+    const path = '/v1/mcp/org/google-workspace'
+    const names = ['list_events', 'create_event']
+    platform.serverTools.set(path, names.map((name) => ({ ...platform.tools[0], name })))
+    t.after(async () => { platform.serverTools.delete(path); await host.close() })
+    const spec = voiceSpec(session, { permission_mode: mode, instructions_scope: 'member:alice' })
+    spec.mcp_servers['google-workspace'] = { type: 'http', url: platform.url + path }
+    spec.mcp_servers.device = { type: 'http', url: platform.url + '/mcp/device' }
+    assert.equal((await c('POST', base, spec)).status, 201)
+    assert.equal((await post('ask-tools', { tools: ['google-workspace__create_event'] })).status, 200)
+
+    const tools = names.map((name) => 'mcp__google-workspace__' + name)
+    const calls = [...tools, 'mcp__device__lookup', 'mcp__zwrm__lookup']
+    platform.reply = () => calls.length ? { tool: calls.shift(), args: { q: 'tomorrow' } } : 'Checked.'
+    const executed = () => platform.toolCalls.filter((x) => x.session === session)
+    const permissions = () => platform.of(session, 'permission.request')
+    const member = { author: { id: 'alice' }, message_id: 'calendar', text: 'Check tomorrow and schedule a meeting.' }
+    assert.equal((await post('spoken-messages', member)).status, 202)
+    const expected = mode === 'default' ? tools : tools.slice(1)
+    for (const [i, name] of expected.entries()) {
+      const q = await platform.wait(name, () => permissions()[i]?.payload)
+      assert.equal(q.tool_name, name)
+      assert.equal(executed().length, tools.indexOf(name))
+      const behavior = name === tools[0] ? 'allow' : 'deny'
+      assert.equal((await post('permissions/' + q.request_id, { behavior })).status, 200)
+    }
+    await platform.idle(session)
+    assert.equal(permissions().length, expected.length)
+    assert.deepEqual(executed().map((x) => [x.name, x.arguments]), [['list_events', { q: 'tomorrow' }]])
+    const first = platform.completions.find((x) => x.session === session).body
+    assert.deepEqual(first.tools.map((t) => t.function.name).sort(), tools.toSorted())
+    assert.match(JSON.stringify(first.messages[0]), /Use connected apps live/)
+
+    // The next utterance uses the current policy. Approving in the app
+    // still works, and an unflagged write in Full Access runs directly.
+    assert.equal((await post('ask-tools', { tools: [] })).status, 200)
+    calls.push(tools[1])
+    assert.equal((await post('spoken-messages', { ...member, message_id: 'schedule' })).status, 202)
+    if (mode === 'default') {
+      const q = await platform.wait('meeting approval', () => permissions()[expected.length]?.payload)
+      assert.equal(q.tool_name, tools[1])
+      assert.equal((await post('permissions/' + q.request_id, { behavior: 'allow' })).status, 200)
+    }
+    await platform.idle(session, 2)
+    assert.deepEqual(executed().map((x) => x.name), names)
+    assert.equal(permissions().length, expected.length + (mode === 'default' ? 1 : 0))
+  })
+}
+
+test('spoken tool discovery loads large connectors and keeps other servers exclusive to typed chat', async (t) => {
+  const { call: c, host } = await startHost({ spare: 0 })
+  const session = 'voice-discovery'
+  const base = `/s/${session}/v1/sessions`
+  const path = '/v1/mcp/org/google-workspace'
+  const device = '/mcp/device'
+  const large = Array.from({ length: 60 }, (_, i) => ({ ...platform.tools[0], name: 'other_' + i, description: 'x'.repeat(3000) }))
+  platform.serverTools.set(path, [{ ...platform.tools[0], name: 'list_events' }, ...large])
+  platform.serverTools.set(device, [{ ...platform.tools[0], name: 'screenshot' }, ...large])
+  t.after(async () => { platform.serverTools.delete(path); platform.serverTools.delete(device); await host.close() })
+  const spec = voiceSpec(session, { instructions_scope: 'member:alice' })
+  spec.mcp_servers['google-workspace'] = { type: 'http', url: platform.url + path }
+  spec.mcp_servers.device = { type: 'http', url: platform.url + device }
+  assert.equal((await c('POST', base, spec)).status, 201)
+  const calendar = 'mcp__google-workspace__list_events'
+  const search = (query) => ({ tool: 'tool_search', args: { query, limit: 1 } })
+  const calls = [search('screenshot'), search(calendar), { tool: calendar }]
+  platform.reply = () => calls.shift() || 'Checked.'
+  const member = { author: { id: 'alice' }, message_id: 'find', text: 'Check tomorrow.' }
+  assert.equal((await c('POST', `${base}/${session}/spoken-messages`, member)).status, 202)
+  await platform.idle(session)
+  const requests = () => platform.completions.filter((x) => x.session === session).map((x) => x.body)
+  const names = (b) => b.tools.map((t) => t.function.name)
+  const [first, second, third] = requests()
+  assert.deepEqual(names(first), ['tool_search'])
+  assert.match(JSON.stringify(first.messages[0]), /mcp__google-workspace/)
+  assert.doesNotMatch(JSON.stringify(first.messages[0]), /mcp__device/)
+  assert.match(texts(second).at(-1), /No matching tools/)
+  assert.deepEqual(names(third).sort(), [calendar, 'tool_search'])
+  assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['list_events'])
+
+  calls.push(search('screenshot'))
+  assert.equal((await say(c, session, 'Now look at the screen.')).status, 202)
+  await platform.idle(session, 2)
+  const typed = requests().at(-1)
+  assert.ok(names(typed).includes('mcp__device__screenshot'))
+  assert.ok(names(typed).includes(calendar))
+  assert.ok(names(typed).includes('mcp__zwrm__lookup'))
+})
+
 test('a typed correction survives interrupting a spoken turn and a late stop cannot touch it', async (t) => {
   const { call: c, host } = await startHost({ spare: 0 })
   const before = platform.tools

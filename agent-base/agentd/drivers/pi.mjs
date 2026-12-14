@@ -65,7 +65,7 @@ import {
 import { buildRunTools } from './pi-run-tools.mjs'
 import { platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
-import { SpokenText, prepareSpokenTool, spokenAssistant, spokenContext, spokenPrompt, visibleText } from './pi-voice.mjs'
+import { SpokenText, prepareSpokenTool, spokenAssistant, spokenContext, spokenPrompt, spokenToolsFor, visibleText } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
 import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
@@ -267,7 +267,7 @@ export async function createPiDriver(s, spec, h) {
         // Validate live tools before every exemption, including full access.
         // Valid calls still go through the ordinary chat policy below.
         const voice = spoken() ? s.isolatedInput.origin : null
-        const liveVerdict = voice && prepareSpokenTool(ev.toolName, ev.input, voice.message_id)
+        const liveVerdict = voice && prepareSpokenTool(ev.toolName, ev.input, voice.message_id, spokenTools)
         if (liveVerdict?.block) return liveVerdict
         // Tool policy (#1330) rules ahead of the permission mode: a blocked
         // tool is refused in EVERY mode, and a confirm verdict (destructive
@@ -309,7 +309,7 @@ export async function createPiDriver(s, spec, h) {
           // wipe the approved tool's arguments (review finding).
           if (decision.updatedInput && typeof decision.updatedInput === 'object') {
             if (voice) {
-              const checked = prepareSpokenTool(ev.toolName, decision.updatedInput, voice.message_id)
+              const checked = prepareSpokenTool(ev.toolName, decision.updatedInput, voice.message_id, spokenTools)
               if (checked?.block) return checked
             }
             const next = { ...decision.updatedInput }
@@ -333,7 +333,15 @@ export async function createPiDriver(s, spec, h) {
   // model loads the ones it needs with pi's tool_search, which is switched
   // on once the session exists (below). Set once the bridge is built; the
   // extension reads it before each prompt.
-  let deferredTools = []
+  // Search results include tool descriptions, so restrict the candidates
+  // before pi ranks and activates them. Preserve the chat's active tools.
+  const toolSearchExtension = (pi) => createToolSearchExtension()({
+    ...pi,
+    getAllTools() {
+      const tools = pi.getAllTools()
+      return spoken() ? tools.filter((tool) => spokenTools.has(tool.name)) : tools
+    },
+  })
   const toolLoadingExtension = {
     name: 'zwrm-tool-loading',
     factory: (pi) => {
@@ -346,17 +354,19 @@ export async function createPiDriver(s, spec, h) {
       })
       // tool_search lists no servers, so the prompt names them.
       pi.on('before_agent_start', (event) => {
-        if (spoken()) {
-          const spreadsheet = !hosted && resourceLoader.getSkills().skills.some((skill) => skill.name === 'xlsx')
-          return spokenPrompt(event, s.isolatedInput.brief, spreadsheet)
-        }
+        const live = spoken()
         const sections = event.systemPromptOptions?.sections
-        if (!sections) return
-        const section = deferredToolsSection(deferredTools)
-        if (section) sections[DEFERRED_TOOLS_SECTION] = section
-        else delete sections[DEFERRED_TOOLS_SECTION]
+        if (sections) {
+          const section = deferredToolsSection(live ? spokenDeferred : bridge.deferred)
+          if (section) sections[DEFERRED_TOOLS_SECTION] = section
+          else delete sections[DEFERRED_TOOLS_SECTION]
+        }
+        if (live) {
+          const spreadsheet = !hosted && resourceLoader.getSkills().skills.some((skill) => skill.name === 'xlsx')
+          return spokenPrompt(event, s.isolatedInput.brief, spreadsheet, spokenTools)
+        }
       })
-      pi.on('context_with_system', (event) => spoken() ? spokenContext(event.messages) : undefined)
+      pi.on('context_with_system', (event) => spoken() ? spokenContext(event.messages, spokenTools) : undefined)
     },
   }
 
@@ -383,7 +393,7 @@ export async function createPiDriver(s, spec, h) {
     // message into the current one unless the provider's compat sets
     // supportsMidConvoSystemMessages, which build/pi_models.go never does.
     ...(spec.append_system_prompt ? { appendSystemPrompt: [spec.append_system_prompt] } : {}),
-    extensionFactories: [gateExtension, createToolSearchExtension(), toolLoadingExtension, ...(hosted ? [imageLimitExtension] : [])],
+    extensionFactories: [gateExtension, toolSearchExtension, toolLoadingExtension, ...(hosted ? [imageLimitExtension] : [])],
   })
   await resourceLoader.reload()
 
@@ -397,7 +407,9 @@ export async function createPiDriver(s, spec, h) {
   // (resume jail, model resolution, loader) can't leak connected clients.
   const bridge = await buildBridgedTools(spec.mcp_servers, h.log,
     { cwd, harness: 'pi', toolBudgetChars: toolBudgetChars(toolBudgetWindow(resolved.model)) })
-  deferredTools = bridge.deferred
+  const spokenTools = spokenToolsFor(bridge.tools, h.connectorServers)
+  const spokenDeferred = bridge.deferred.filter(({ slug }) => h.connectorServers.has(slug))
+  if (spokenDeferred.length) spokenTools.add(TOOL_SEARCH)
   const customTools = [...bridge.tools, ...buildRunTools(s, h, spec)]
 
   let session
@@ -421,7 +433,7 @@ export async function createPiDriver(s, spec, h) {
     // own MCP support switches it on) fires only from bindExtensions, which
     // this driver does not call. A resumed session also gets back the
     // deferred tools its tool_search calls had loaded.
-    if (deferredTools.length > 0) {
+    if (bridge.deferred.length > 0) {
       const deferredNames = new Set(bridge.tools.filter((t) => t.exposure === 'deferred').map((t) => t.name))
       const loaded = searchLoadedToolNames(session.sessionManager.getBranch(), TOOL_SEARCH)
         .filter((name) => deferredNames.has(name))

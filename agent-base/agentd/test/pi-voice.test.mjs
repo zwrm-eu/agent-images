@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { SpokenText, prepareSpokenTool, spokenAssistant, spokenContext, spokenPrompt } from '../drivers/pi-voice.mjs'
+import { SpokenText, prepareSpokenTool, spokenAssistant, spokenContext, spokenPrompt, spokenToolsFor } from '../drivers/pi-voice.mjs'
 
 const delegate = 'mcp__zwrm__delegate'
 const status = 'mcp__zwrm__task_status'
 const searches = ['mcp__zwrm__search_knowledge', 'mcp__zwrm__web_search', 'mcp__zwrm__web_fetch', 'mcp__zwrm__list_agents']
 
-test('spoken policy blocks native, discovered and unknown tools before permission mode', () => {
+test('spoken policy blocks native, unconfigured and unknown tools before permission mode', () => {
   const hidden = [
     'bash', 'read', 'write', 'edit', 'tool_search', 'wait_for_task', 'mcp__device__screenshot', 'mcp__office__send',
     'mcp__zwrm__delegate_task', 'mcp__zwrm__task_cancel', 'mcp__zwrm__answer_task_question', 'mcp__zwrm__research',
@@ -19,6 +19,22 @@ test('spoken policy blocks native, discovered and unknown tools before permissio
   const [voice] = spokenContext(messages).messages
   for (const list of [voice.toolsAdded, voice.toolsRemoved]) assert.deepEqual(list.map((t) => t.name), searches)
   assert.equal(messages[0].toolsAdded.length, hidden.length + searches.length)
+})
+
+test('voice admits exactly the connector tools listed in this session, including on resume', () => {
+  const mail = 'mcp__google-workspace__search_threads'
+  const local = 'mcp__browser__open'
+  const device = 'mcp__device__screenshot'
+  const removed = 'mcp__google-workspace__trash_thread'
+  const bridge = [mail, local, device].map((name) => ({ name }))
+  const allowed = spokenToolsFor(bridge, new Set(['google-workspace']))
+  const restored = [{ role: 'system', toolsAdded: [...bridge, { name: removed }] }]
+  assert.deepEqual(spokenContext(restored, allowed).messages[0].toolsAdded, [{ name: mail }])
+  assert.equal(prepareSpokenTool(mail, {}, 'message', allowed), undefined)
+  for (const name of [removed, local, device, 'tool_search', 'bash']) {
+    assert.equal(prepareSpokenTool(name, {}, 'message', allowed).block, true)
+  }
+  assert.equal(prepareSpokenTool(mail, {}, 'message', spokenToolsFor(bridge, new Set())).block, true)
 })
 
 test('spoken task declarations expose only live parameters and preserve the original schemas', () => {

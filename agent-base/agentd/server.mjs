@@ -432,6 +432,9 @@ async function startSession(spec) {
     cancelPendingPermissions,
     resumeIfUnblocked,
     isEscalatedTool,
+    // Only the session's gateway connectors, before any image servers were
+    // merged in. Drivers need the names, never the upstream URLs.
+    connectorServers: new Set(broker.connectors.keys()),
     VERSION,
     MAX_SLEEP_SECONDS,
     // The codex ChatGPT login, kept current by the control plane (#2328).
