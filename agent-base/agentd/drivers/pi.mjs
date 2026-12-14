@@ -264,9 +264,8 @@ export async function createPiDriver(s, spec, h) {
         // new pending prompt would wedge the wind-down forever, so deny
         // immediately (no permission.request — nobody is left to answer it).
         if (s.ending) return { block: true, reason: 'session ended' }
-        // Before every exemption, including tool_search, hosted file reads
-        // and full access. Live delegation starts independent work and
-        // always needs the member's approval, even under auto-approve.
+        // Validate live tools before every exemption, including full access.
+        // Valid calls still go through the ordinary chat policy below.
         const voice = spoken() ? s.isolatedInput.origin : null
         const liveVerdict = voice && prepareSpokenTool(ev.toolName, ev.input, voice.message_id)
         if (liveVerdict?.block) return liveVerdict
@@ -276,12 +275,12 @@ export async function createPiDriver(s, spec, h) {
         // bypassPermissions / auto-approve. Unattended runs have nobody to
         // answer a prompt, so the evaluator downgrades confirm to a block
         // there instead of wedging the turn.
-        let forceConfirm = Boolean(liveVerdict?.confirm)
+        let forceConfirm = false
         if (spec.tool_policy) {
           const verdict = evaluateToolPolicy(spec.tool_policy, ev.toolName, ev.input,
             { interactive: Boolean(spec.interactive) })
           if (verdict.block) return { block: true, reason: verdict.reason }
-          forceConfirm ||= Boolean(verdict.confirm)
+          forceConfirm = Boolean(verdict.confirm)
         }
         if (platformTools.has(ev.toolName) && !forceConfirm) return undefined
         if (mode === 'bypassPermissions' && !forceConfirm && !h.isEscalatedTool(ev.toolName, spec.escalate_servers)) return undefined

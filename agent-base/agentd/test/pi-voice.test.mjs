@@ -40,10 +40,10 @@ test('spoken task declarations expose only live parameters and preserve the orig
   assert.deepEqual(toolsAdded, original)
 })
 
-test('live handoffs require app approval and pin the same key across retries and permission edits', () => {
+test('live handoffs defer to chat permissions and pin the same key across retries and edits', () => {
   const task = { agent: 'editor', brief: 'Check the title' }
   for (const input of [{ ...task }, { ...task, key: 'other' }]) {
-    assert.deepEqual(prepareSpokenTool(delegate, input, 'first'), { confirm: true })
+    assert.equal(prepareSpokenTool(delegate, input, 'first'), undefined)
     assert.deepEqual(input, { ...task, key: 'voice:first' })
     prepareSpokenTool(delegate, input, 'second')
     assert.equal(input.key, 'voice:second')

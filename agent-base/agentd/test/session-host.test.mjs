@@ -659,7 +659,7 @@ for (const mode of ['default', 'bypassPermissions']) {
 }
 
 for (const mode of ['default', 'bypassPermissions']) {
-  test(`spoken web and task tools respect ${mode} and require approval for handoff`, async (t) => {
+  test(`spoken web and task tools respect ${mode} and live approval rules`, async (t) => {
     const { call: c, host } = await startHost({ spare: 0 })
     const session = 'live-tools-' + mode
     const base = `/s/${session}/v1/sessions`
@@ -675,7 +675,7 @@ for (const mode of ['default', 'bypassPermissions']) {
     platform.tools = [...live, 'task_cancel', 'answer_task_question'].map((name) => ({
       name, description: name, inputSchema: { type: 'object', properties: properties[name] || {} },
     }))
-    const spec = voiceSpec(session, { permission_mode: mode, auto_approve: mode === 'bypassPermissions', instructions_scope: 'member:alice;instructions:2' })
+    const spec = voiceSpec(session, { permission_mode: mode, instructions_scope: 'member:alice;instructions:2' })
     assert.equal((await c('POST', base, spec)).status, 201)
     const member = { author: { id: 'alice' }, message_id: 'handoff', text: 'Check the web and ask Heidi to summarize.' }
     const brief = { agent: 'heidi', brief: 'Summarize public prices.' }
@@ -692,7 +692,7 @@ for (const mode of ['default', 'bypassPermissions']) {
     const executed = () => platform.toolCalls.filter((x) => x.session === session)
     const permissions = () => platform.of(session, 'permission.request')
     assert.equal((await post('spoken-messages', member)).status, 202)
-    const expected = mode === 'default' ? live : ['delegate']
+    const expected = mode === 'default' ? live : []
     for (const [i, name] of expected.entries()) {
       const q = await platform.wait(name, () => permissions()[i]?.payload)
       assert.equal(q.tool_name, 'mcp__zwrm__' + name)
@@ -710,6 +710,10 @@ for (const mode of ['default', 'bypassPermissions']) {
     assert.deepEqual(Object.keys(tools.find((tool) => tool.name.endsWith('__delegate')).parameters.properties).sort(), ['agent', 'brief'])
     assert.equal(platform.of(session, 'sdk.assistant').at(-1).payload.voice_brief, undefined)
 
+    // A live policy update must still require approval in full access.
+    if (mode === 'bypassPermissions') {
+      assert.equal((await post('ask-tools', { tools: ['zwrm'] })).status, 200)
+    }
     // Edited approval input cannot smuggle files into a live task.
     platform.reply = (body) => body.messages.at(-1).role === 'tool' ? 'Done.' : { tool: 'mcp__zwrm__delegate', args: brief }
     assert.equal((await post('spoken-messages', { ...member, message_id: 'edited' })).status, 202)
