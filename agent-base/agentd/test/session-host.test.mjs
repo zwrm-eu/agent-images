@@ -580,7 +580,10 @@ for (const mode of ['default', 'bypassPermissions']) {
     const session = 'voice-' + mode
     const base = `/s/${session}/v1/sessions`
     const post = (action, body) => c('POST', `${base}/${session}/${action}`, body)
-    const member = { author: { id: 'alice' }, message_id: 'spoken', text: '/compact literal', voice_brief: 'Earlier draft' }
+    const spokenTime = 'Tuesday, 2026-12-15 23:59:55 UTC+01:00 (Europe/Berlin)'
+    const workTime = 'Wednesday, 2026-12-16 00:01:00 UTC+01:00 (Europe/Berlin)'
+    const typedTime = 'Tuesday, 2026-12-15 18:02:00 UTC-05:00 (America/New_York)'
+    const member = { turn_time: spokenTime, author: { id: 'alice' }, message_id: 'spoken', text: '/compact literal', voice_brief: 'Earlier draft' }
     const before = platform.tools
     t.after(async () => { platform.tools = before; await host.close() })
     platform.tools = ['lookup', 'search_knowledge', 'read_skill', 'read_file', 'delegate_task'].map((name) => ({
@@ -610,7 +613,9 @@ for (const mode of ['default', 'bypassPermissions']) {
       assert.deepEqual(body.tools.map((tool) => tool.function.name), ['mcp__zwrm__search_knowledge'])
       assert.match(JSON.stringify(body.messages[0]), /Earlier draft/)
     }
-    assert.deepEqual(texts(requests[0].body), ['user: /compact literal'])
+    const heard = 'user: [Current time: ' + spokenTime + ']\n/compact literal'
+    assert.deepEqual(texts(requests[0].body), [heard])
+    assert.equal(platform.of(session, 'message.context')[0].payload.text, member.text)
     assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['search_knowledge'])
     const started = platform.of(session, 'turn.started')[0]
     for (const type of ['turn.started', 'message.context', 'sdk.partial', 'sdk.assistant']) {
@@ -627,7 +632,7 @@ for (const mode of ['default', 'bypassPermissions']) {
     assert.equal(platform.of(session, 'sdk.result')[0].payload.result, 'That will take some time.')
 
     platform.reply = (body) => body.messages.at(-1).role === 'tool' ? 'Done.' : { tool: 'mcp__zwrm__lookup' }
-    const work = { ...member, message_id: 'work', text: 'Look it up' }
+    const work = { ...member, turn_time: workTime, message_id: 'work', text: 'Look it up' }
     assert.equal((await post('deferred-messages', work)).status, 202)
     assert.equal((await post('deferred-messages', work)).body.duplicate, true)
     if (mode === 'default') {
@@ -641,19 +646,21 @@ for (const mode of ['default', 'bypassPermissions']) {
     assert.deepEqual(workRequests.map((x) => x.body.model), ['zwrm/auto', 'zwrm/auto'])
     for (const { body } of workRequests) assert.equal(body.reasoning_effort, undefined)
     const deferred = workRequests.at(-1).body
-    assert.ok(texts(deferred).includes('user: /compact literal'))
+    assert.ok(texts(deferred).includes(heard))
+    assert.ok(texts(deferred).includes('user: [Current time: ' + workTime + ']\nLook it up'))
     assert.ok(deferred.tools.some((tool) => tool.function.name === 'mcp__zwrm__lookup'))
     assert.doesNotMatch(JSON.stringify(deferred.messages[0]), /Earlier draft|live spoken turn/)
     assert.equal(platform.of(session, 'message.context')[1].payload.message_id, 'work')
     assert.deepEqual(platform.toolCalls.filter((x) => x.session === session).map((x) => x.name), ['search_knowledge', 'lookup'])
 
     platform.reply = () => 'Here it is.'
-    assert.equal((await post('messages', { text: 'Show me the result.' })).status, 202)
+    assert.equal((await post('messages', { text: 'Show me the result.', turn_time: typedTime })).status, 202)
     await platform.idle(session, 3)
     const typed = platform.completions.at(-1).body
     assert.equal(typed.model, spec.model)
     assert.equal(typed.reasoning_effort, spec.effort)
-    assert.ok(texts(typed).includes('user: Look it up'))
+    assert.equal(texts(typed).at(-1), 'user: [Current time: ' + typedTime + ']\nShow me the result.')
+    assert.deepEqual(platform.of(session, 'message.context').map(x => x.payload.text), [member.text, work.text, 'Show me the result.'])
     assert.deepEqual(platform.of(session, 'context.usage').map((x) => x.payload.window), [1_000_000, 128_000, 100_000])
   })
 }

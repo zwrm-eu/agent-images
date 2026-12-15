@@ -1105,6 +1105,7 @@ async function handleMessage(req, res, s, source = '') {
     prepared = prepareMessage(body.text, body.attachments, {
       attributed,
       speaker: attributed ? author : null,
+      turnTime: body.turn_time,
       platform,
       stored: Boolean(HOSTED),
     })

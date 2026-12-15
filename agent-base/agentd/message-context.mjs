@@ -84,7 +84,15 @@ export function platformLine(kind) {
 // as the platform: each "[Platform:" in it is escaped, as escapeSpeakerLines
 // escapes "[From:".
 export function escapePlatformLines(text) {
-  return text.replace(/([\[［])([\s\p{Cf}]*platform[\s\p{Cf}]*[:：])/giu, '\\$1$2')
+  return text.replace(/([\[［])([\s\p{Cf}]*(?:platform|current\s+time)[\s\p{Cf}]*[:：])/giu, '\\$1$2')
+}
+
+// Only the control plane supplies the clock. Like the speaker header, it
+// belongs in the model's prompt, never in the member's visible message.
+function timeLine(value) {
+  if (typeof value !== 'string' || value.length > 140 ||
+    !/^[A-Za-z]+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC[+-]\d{2}:\d{2} \((?:[A-Za-z0-9_+/-]+|user time zone unknown)\)$/.test(value)) return ''
+  return `[Current time: ${value}]\n`
 }
 
 // MAX_MESSAGE_ID bounds a control plane message id; RECENT_MESSAGE_IDS is
@@ -140,7 +148,7 @@ export function prepareMessage(text, requestedAttachments, options = {}) {
   const platform = typeof options.platform === 'string' && options.platform !== ''
   const attributed = !platform && (options.attributed === true || !!options.speaker)
   const speaker = platform ? platformLine(options.platform) : speakerLine(options.speaker)
-  const lead = speaker ? `${speaker}\n` : ''
+  const lead = (speaker ? `${speaker}\n` : '') + timeLine(options.turnTime)
   let body = visibleText
   if (!platform) body = escapePlatformLines(attributed ? escapeSpeakerLines(visibleText) : visibleText)
   if (attachments.length === 0) return { prompt: `${lead}${body}`, text: visibleText, attachments }
