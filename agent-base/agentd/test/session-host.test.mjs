@@ -101,6 +101,11 @@ test('what the platform says at the start goes to the model before the message a
   const said = platform.of('st', 'message.context')
   assert.deepEqual(said.map((e) => [e.payload.text, e.payload.author?.id]), [['Good morning', 'alice']])
   assert.doesNotMatch(JSON.stringify(platform.events.get('st')), /the offer/)
+  // The harness's own transcript does hold it, once, in that message: an agent goes
+  // on from it, and an export or erasure of the transcript covers it there.
+  const stored = platform.transcripts.get('st').filter((e) => e.includes('the offer'))
+  assert.equal(stored.length, 1)
+  assert.match(stored[0], /Platform: start of the conversation.*Good morning/)
   assert.equal(platform.of('st', 'sdk.result').length, 1, 'it is one turn')
 })
 
