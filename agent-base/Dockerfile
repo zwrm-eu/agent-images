@@ -183,8 +183,18 @@ RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}
     && test "$(/home/agent/.local/bin/claude --version | cut -d' ' -f1)" = "${CLAUDE_CODE_VERSION}"
 ENV PATH="/home/agent/.local/bin:${PATH}"
 
-# -- SSH server configuration --------------------------------------------------
+# -- Claude Code's own memory is off (#1842) -----------------------------------
+# The platform's memories are the only ones an agent keeps. The control plane
+# sets CLAUDE_CODE_DISABLE_AUTO_MEMORY in every agent VM, but Claude Code reads
+# the "env" of a settings file over its environment, and the agent or a
+# repository can write one. Managed settings win over every other settings
+# file, --settings and the environment, for any claude started here, a command
+# run over SSH without a login shell included. The variable is what decides:
+# autoMemoryEnabled alone loses to CLAUDE_CODE_DISABLE_AUTO_MEMORY=0.
 USER root
+COPY --chmod=0644 claude-managed-settings.json /etc/claude-code/managed-settings.json
+
+# -- SSH server configuration --------------------------------------------------
 RUN mkdir -p /var/run/sshd \
     && sed -i 's/#*PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config \
     && sed -i 's/#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config \

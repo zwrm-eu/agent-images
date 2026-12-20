@@ -170,6 +170,15 @@ export const CLAUDE_SESSION_ENV = Object.freeze({
   BASH_MAX_TIMEOUT_MS: String(24 * 60 * 60 * 1000),
 })
 
+// CLAUDE_MEMORY_OFF switches Claude Code's own memory off (#1842): the
+// platform's memories are the only ones an agent keeps. No default like the
+// ones above: nothing in the VM's environment or the session's spec changes
+// it. Claude Code reads a settings file's "env" over its environment, so the
+// session's --settings, which win over the user's and the project's files,
+// carry it too. The image's managed settings do the same for a claude started
+// any other way.
+export const CLAUDE_MEMORY_OFF = Object.freeze({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' })
+
 // A session's model requests go through the platform when the daemon's own
 // environment points ANTHROPIC_BASE_URL at agentd's broker (#2169: the
 // control plane sets it at boot for an organization that hides personal data
@@ -186,6 +195,11 @@ function modelRequestsBrokered(daemonEnv) {
 // would stop working. Null when the harness talks to Anthropic itself.
 export function brokeredModelSettings(daemonEnv = process.env) {
   return modelRequestsBrokered(daemonEnv) ? { skipWebFetchPreflight: true } : null
+}
+
+// sessionSettings are the --settings every session's harness gets.
+export function sessionSettings(daemonEnv = process.env) {
+  return { autoMemoryEnabled: false, env: { ...CLAUDE_MEMORY_OFF }, ...brokeredModelSettings(daemonEnv) }
 }
 
 // OFF_ROUTE_ENV names what would take such a session's model requests
@@ -554,9 +568,8 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
   const claudeExecutable = resolveClaudeExecutable()
   h.log(`claude session: using CLI at ${claudeExecutable}`)
 
-  const env = brokeredModelEnv({ ...CLAUDE_SESSION_ENV, ...process.env, ...(spec.env || {}) })
-  const brokered = brokeredModelSettings()
-  if (brokered) h.log('claude session: model requests go through the platform')
+  const env = brokeredModelEnv({ ...CLAUDE_SESSION_ENV, ...process.env, ...(spec.env || {}), ...CLAUDE_MEMORY_OFF })
+  if (brokeredModelSettings()) h.log('claude session: model requests go through the platform')
   const disallowedTools = claudeDisallowedTools(spec)
   if (spec.web_off) h.log('claude session: internet access is off; WebSearch and WebFetch are not offered')
   const options = {
@@ -603,12 +616,10 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
     stderr: (line) => h.log('[claude stderr]', line),
     ...(spec.model ? { model: spec.model } : {}),
     ...(spec.resume_sdk_session_id ? { resume: spec.resume_sdk_session_id } : {}),
-    ...(spec.effort || brokered ? {
-      extraArgs: {
-        ...(spec.effort ? { effort: spec.effort } : {}),
-        ...(brokered ? { settings: JSON.stringify(brokered) } : {}),
-      },
-    } : {}),
+    extraArgs: {
+      ...(spec.effort ? { effort: spec.effort } : {}),
+      settings: JSON.stringify(sessionSettings()),
+    },
     // Connector tools (#730): the CP passes SDK mcpServers entries verbatim —
     // typically one http entry (gateway endpoint + platform bearer token).
     // Tool calls surface as mcp__{server}__{tool} through canUseTool. The
