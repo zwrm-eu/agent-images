@@ -88,6 +88,22 @@ test('a conversation is answered, its process ends, and the next message goes on
   assert.ok(Math.abs(second - 2 * cost) < 1e-9, `the session's cost goes on from ${cost}, got ${second}`)
 })
 
+test('what the platform says at the start goes to the model before the message and on no timeline', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'Morning.'
+  assert.equal((await c('POST', '/s/st/v1/sessions', platform.spec('st'))).status, 201)
+  const took = await c('POST', '/s/st/v1/sessions/st/messages', { text: 'Good morning', start: 'Open: the offer', author: { id: 'alice' } })
+  assert.deepEqual([took.status, took.body], [202, { queued: true, start_placed: true }])
+  await platform.idle('st')
+  assert.deepEqual(texts(platform.completions.at(-1).body), [
+    'user: [Platform: start of the conversation]\nOpen: the offer\n[Platform: end]\n\nGood morning',
+  ])
+  const said = platform.of('st', 'message.context')
+  assert.deepEqual(said.map((e) => [e.payload.text, e.payload.author?.id]), [['Good morning', 'alice']])
+  assert.doesNotMatch(JSON.stringify(platform.events.get('st')), /the offer/)
+  assert.equal(platform.of('st', 'sdk.result').length, 1, 'it is one turn')
+})
+
 test('only the tools the session was given exist, and calls go out as that session', async () => {
   const { call: c } = await startHost()
   platform.reply = (body) => (body.messages.at(-1).role === 'tool' ? 'Found it.' : { tool: 'mcp__zwrm__lookup', args: { q: 'opening hours' } })
@@ -851,7 +867,8 @@ test('a typed correction survives interrupting a spoken turn and a late stop can
   assert.equal((await post('spoken-messages', member)).status, 202)
   await platform.wait('permission', () => platform.of(session, 'permission.request')[0])
   assert.equal((await post('deferred-messages', { ...member, message_id: 'other' })).status, 409)
-  assert.equal((await post('messages', { text: 'typed correction', source: 'voice' })).body.held, true)
+  // Held, so without what the platform says at the start, and it says so.
+  assert.deepEqual((await post('messages', { text: 'typed correction', source: 'voice', start: 'Open: the offer' })).body, { queued: true, held: true })
   assert.equal((await post('interrupt-spoken', { message_id: 'other' })).body.interrupted, false)
   assert.equal((await post('interrupt-spoken', member)).body.interrupted, true)
   const question = await platform.wait('next question', () => platform.of(session, 'permission.request')[1])
@@ -865,6 +882,7 @@ test('a typed correction survives interrupting a spoken turn and a late stop can
   assert.notEqual(messages[0].turn_id, messages[1].turn_id)
   assert.equal(messages[1].payload.source, undefined)
   assert.equal(messages[1].payload.text, 'typed correction')
+  assert.doesNotMatch(JSON.stringify(platform.completions.filter((x) => x.session === session)), /the offer/)
   assert.deepEqual(platform.completions.filter((x) => x.session === session).map(({ body }) => [body.model, body.reasoning_effort]), [
     ['anthropic/claude-haiku-5-5', 'none'], [spec.model, spec.effort], [spec.model, spec.effort],
   ])

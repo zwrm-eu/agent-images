@@ -130,12 +130,25 @@ export class RecentIds {
   }
 }
 
+// startBlock is what the platform tells the agent at the start of a conversation
+// (#2785), between two lines only the platform writes: goals and titles in it are
+// people's and the agent's own words, so nothing in them may pose as either.
+// Bounded well past the control plane's own limit. The control plane's model
+// routing leaves it out by these two lines (withoutStart in llmgateway).
+const MAX_START = 8000
+function startBlock(value) {
+  const text = typeof value === 'string' ? value.trim().slice(0, MAX_START) : ''
+  if (!text) return ''
+  return `${platformLine('start of the conversation')}\n${escapePlatformLines(escapeSpeakerLines(text))}\n${platformLine('end')}\n\n`
+}
+
 // options.attributed marks a shared chat's message (#1784): options.speaker
 // (a cleaned author, null for a message no member sent) leads the prompt
 // with speakerLine, and the text's own "[From:" lines are escaped.
 // options.platform (a kind, #1910) marks a message the control plane sends
 // itself: platformLine leads it and nothing in it is escaped. Every other
-// message has its "[Platform:" lines escaped.
+// message has its "[Platform:" lines escaped. options.start is what comes
+// before the text for the harness alone (startBlock); `started` says it is there.
 export function prepareMessage(text, requestedAttachments, options = {}) {
   if (typeof text !== 'string') throw new Error('missing text')
   if (requestedAttachments != null && !Array.isArray(requestedAttachments)) throw new Error('attachments must be an array')
@@ -148,10 +161,12 @@ export function prepareMessage(text, requestedAttachments, options = {}) {
   const platform = typeof options.platform === 'string' && options.platform !== ''
   const attributed = !platform && (options.attributed === true || !!options.speaker)
   const speaker = platform ? platformLine(options.platform) : speakerLine(options.speaker)
-  const lead = (speaker ? `${speaker}\n` : '') + timeLine(options.turnTime)
+  const start = startBlock(platform ? '' : options.start)
+  const lead = (speaker ? `${speaker}\n` : '') + timeLine(options.turnTime) + start
+  const started = start ? { started: true } : {}
   let body = visibleText
   if (!platform) body = escapePlatformLines(attributed ? escapeSpeakerLines(visibleText) : visibleText)
-  if (attachments.length === 0) return { prompt: `${lead}${body}`, text: visibleText, attachments }
+  if (attachments.length === 0) return { prompt: `${lead}${body}`, text: visibleText, attachments, ...started }
   const references = attachments.map((attachment) =>
     `- ${JSON.stringify(attachment.path)} (${attachment.mime_type}, ${attachment.size} bytes)`).join('\n')
   return {
@@ -162,5 +177,6 @@ export function prepareMessage(text, requestedAttachments, options = {}) {
       `${references}\n${ATTACHED_CONTEXT_END}`,
     text: visibleText,
     attachments,
+    ...started,
   }
 }

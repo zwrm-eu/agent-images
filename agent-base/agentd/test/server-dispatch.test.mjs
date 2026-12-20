@@ -257,7 +257,7 @@ test('an approval that answers no question is refused before the decision is rec
 })
 
 test('image-declared MCP servers (#1676): advertised, and merged after broker activation', async () => {
-  const src = await readFile(new URL('../server.mjs', import.meta.url), 'utf8')
+  const src = await readFile(SERVER, 'utf8')
   const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'image-mcp'"), 'the image-mcp cap must be advertised')
   // The broker refuses non-platform URLs, so the image's stdio servers must
@@ -267,7 +267,7 @@ test('image-declared MCP servers (#1676): advertised, and merged after broker ac
 })
 
 test('desktop (#1680): advertised, routed, and the upgrade path is token-gated', async () => {
-  const src = await readFile(new URL('../server.mjs', import.meta.url), 'utf8')
+  const src = await readFile(SERVER, 'utf8')
   const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'desktop'"), 'the desktop cap must be advertised')
   assert.ok(capsLine.includes("'speaker-attribution'"), 'the speaker-attribution cap must be advertised')
@@ -283,7 +283,7 @@ test('desktop (#1680): advertised, routed, and the upgrade path is token-gated',
 })
 
 test('session-instructions (#1832): advertised, so the CP resumes a chat shared since its conversation began', async () => {
-  const src = await readFile(new URL('../server.mjs', import.meta.url), 'utf8')
+  const src = await readFile(SERVER, 'utf8')
   const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'session-instructions'"), 'the session-instructions cap must be advertised')
 })
@@ -334,7 +334,7 @@ test('a member\'s message ends a task wait once it is taken; a platform message 
   const queue = message.indexOf('s.driver.queueMessage(')
   const refused = message.indexOf("return send(res, 409, { error: 'session is not accepting messages'")
   const emitted = message.indexOf('emitUserMessage(s, visibleMessage)')
-  const accepted = message.lastIndexOf('send(res, 202, { queued: true })')
+  const accepted = message.lastIndexOf('send(res, 202, { queued: true, ')
   assert.ok(queue < cancel && refused < cancel && emitted < cancel, 'only once the message is taken and on the timeline')
   assert.ok(cancel < accepted, 'before the 202')
   assert.equal(message.split('cancelPendingParks(').length, 2, 'one cancel in handleMessage')
@@ -503,4 +503,10 @@ test('a rule saved while a chat is live reaches it like a mode change (#2135)', 
 test('a command aimed at node processes does not match the daemon', async () => {
   const src = await readFile(SERVER, 'utf8')
   assert.match(src, /^process\.title = 'zwrm-agentd'$/m)
+})
+
+test('a message held for a new set-up, or spoken, goes without what is said at the start of a conversation (#2785)', async () => {
+  const message = handlerBody(await readFile(SERVER, 'utf8'), 'handleMessage')
+  const start = message.indexOf("const start = source || s.isolatedInput || inputHeld(s) ? '' : body.start")
+  assert.ok(start > 0 && start < message.indexOf('prepareMessage('))
 })

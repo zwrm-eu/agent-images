@@ -1099,10 +1099,17 @@ async function handleMessage(req, res, s, source = '') {
   // message for every viewer, and led into the prompt only when the control
   // plane asks (attribute_author), so a private chat's transcript stays plain.
   const author = platform ? null : cleanAuthor(body.author)
+  // What the platform says at the start of a conversation (#2785) goes to the
+  // harness as it is set up now. A message held for a new set-up (#2004), or
+  // spoken, goes without, and so do others taken while it is. The answer says
+  // where it was placed (start_placed); otherwise the control plane sends it
+  // with the next message.
+  const start = source || s.isolatedInput || inputHeld(s) ? '' : body.start
   let prepared
   try {
     const attributed = body.attribute_author === true
     prepared = prepareMessage(body.text, body.attachments, {
+      start,
       attributed,
       speaker: attributed ? author : null,
       turnTime: body.turn_time,
@@ -1154,7 +1161,7 @@ async function handleMessage(req, res, s, source = '') {
   // control plane's own messages (a task result is one); a sleep is the
   // run's own plan and stays.
   if (!platform) cancelPendingParks(s, NEW_MESSAGE, NEW_MESSAGE_CANCELS)
-  send(res, 202, { queued: true })
+  send(res, 202, { queued: true, ...(prepared.started ? { start_placed: true } : {}) })
 }
 
 async function handleCommands(res, s) {
