@@ -46,7 +46,7 @@ import { clearTaskLedger, countBackgroundTasks, createTaskLedger } from './drive
 import { seedState, waitSeedClear, SEED_WAIT_MAX_MS, SEED_FAILED_MESSAGE } from './seedgate.mjs'
 import { EventPusher } from './event-pusher.mjs'
 import { decisionForRequest, permissionDecisionPayload } from './event-payloads.mjs'
-import { RecentIds, cleanAuthor, cleanMessageId, prepareMessage } from './message-context.mjs'
+import { RecentIds, cleanAuthor, cleanMessageId, cleanVia, prepareMessage } from './message-context.mjs'
 import { searchWorkspaceFiles } from './file-search.mjs'
 import {
   filterHeld,
@@ -107,6 +107,10 @@ const PERMISSION_MODES = new Set(['default', 'acceptEdits', 'plan', 'bypassPermi
 // Longer waits belong to ending the turn with a handoff + a follow-up run
 // (see the tool descriptions and the run preamble).
 const MAX_SLEEP_SECONDS = 6 * 3600
+
+// PROCESS tells this process from the one before it at the same address: what a
+// message was sent to, and whether that still runs (#2786).
+const PROCESS = randomUUID()
 
 const VERSION = (() => {
   try {
@@ -539,9 +543,9 @@ function pendingSeedDriver(s, spec, queued) {
   return {
     harness: s.harness,
     start() {},
-    queueMessage(text) {
+    queueMessage(text, id) {
       if (s.ending) return false
-      queued.push(text)
+      queued.push({ text, id })
       return true
     },
     async interrupt() {}, // nothing is running yet
@@ -629,8 +633,8 @@ async function deferStartUntilSeeded(s, spec, helpers, queued) {
   }
   setState(s, 'idle')
   s.driver.start()
-  for (const text of queued.splice(0)) {
-    s.driver.queueMessage(text)
+  for (const { text, id } of queued.splice(0)) {
+    s.driver.queueMessage(text, id)
     emitUserMessage(s, s.deferredMessages.shift() || { text, attachments: [] })
   }
 }
@@ -1110,6 +1114,9 @@ async function handleMessage(req, res, s, source = '') {
     const attributed = body.attribute_author === true
     prepared = prepareMessage(body.text, body.attachments, {
       start,
+      // Part of this message, so it goes along wherever the message does, also
+      // when that waits.
+      about: source ? '' : body.about,
       attributed,
       speaker: attributed ? author : null,
       turnTime: body.turn_time,
@@ -1119,12 +1126,15 @@ async function handleMessage(req, res, s, source = '') {
   } catch (err) {
     throw badRequest(err.message)
   }
+  // Where the person wrote it, for whoever reads the chat (#2786).
+  const via = platform || source ? '' : cleanVia(body.via)
   const visibleMessage = {
     text: prepared.text,
     attachments: prepared.attachments,
     ...(author ? { author } : {}),
     ...(platform ? { source: 'platform', platform_kind: platform } : {}),
     ...(source ? { source } : {}),
+    ...(via ? { via } : {}),
     ...(messageId ? { message_id: messageId } : {}),
   }
   const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId }
@@ -1143,7 +1153,7 @@ async function handleMessage(req, res, s, source = '') {
     : prepared.prompt
   let accepted = false
   try {
-    accepted = !isDone(s) && s.driver.queueMessage(prompt)
+    accepted = !isDone(s) && s.driver.queueMessage(prompt, messageId)
   } finally {
     // Model resolution may reject an isolated turn before it starts.
     if (source && !accepted) s.isolatedInput = null
@@ -1276,6 +1286,13 @@ async function handleMemberInterrupt(req, res, s, source) {
   return handleInterrupt(res, s)
 }
 
+// startInterrupt closes the turn under way and names the messages that end with
+// it (#2786): the one being answered and any queued behind it. None of them runs
+// later, so this is their outcome.
+function startInterrupt(s) {
+  return s.pusher.startDrainingTurn('interrupted', s.driver.cancelInputs?.() ?? [])
+}
+
 async function handleInterrupt(res, s) {
   if (s.isolatedInput && isTurnDraining(s)) return send(res, 202, { interrupted: false })
   // Parks have no SDK abort signal (unlike canUseTool promises): resolve them
@@ -1284,7 +1301,7 @@ async function handleInterrupt(res, s) {
   // Close immediately so a message accepted while the driver interrupt is
   // awaiting can open a distinct canonical turn instead of being mislabeled
   // as steering the cancelled one.
-  const drainingTurnId = s.pusher.startDrainingTurn('interrupted')
+  const drainingTurnId = startInterrupt(s)
   try {
     await s.driver.interrupt()
   } finally {
@@ -1759,7 +1776,7 @@ function replayHeld(s) {
     const prompt = pendingCount > 0
       ? `${item.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
       : item.prompt
-    if (!s.driver.queueMessage(prompt)) {
+    if (!s.driver.queueMessage(prompt, item.messageId)) {
       log(`session ${s.id}: the restarted harness refused held input; dropping ${items.length - i} message(s)`)
       forgetHeld(s, items.slice(i))
       return
@@ -1798,7 +1815,7 @@ function endUndeliverable(s, reason) {
   // (claude's model credential is not brokered): interrupt it, as the
   // control plane stops an orphaned session.
   if ((s.state === 'working' || s.state === 'blocked') && typeof s.driver?.interrupt === 'function') {
-    const drainingTurnId = s.pusher.startDrainingTurn('interrupted')
+    const drainingTurnId = startInterrupt(s)
     Promise.resolve()
       .then(() => s.driver.interrupt())
       .catch((err) => log(`session ${s.id}: interrupt after delivery stopped failed: ${err?.message || err}`))
@@ -1886,6 +1903,7 @@ const server = createServer(async (req, res) => {
       return send(res, 200, {
         ok: true,
         version: VERSION,
+        process: PROCESS,
         // Capability negotiation: the CP refuses to start sessions that need
         // a feature this daemon build lacks (fail loudly, never drop tools).
         // 'escalation' = the canUseTool policy gate + blocked-state signaling
@@ -2117,7 +2135,7 @@ async function release(why) {
     if (s.state !== 'idle') {
       // In the middle of an answer: it stops there, like an interrupt, and its
       // clients see that.
-      const draining = s.pusher.startDrainingTurn('interrupted')
+      const draining = startInterrupt(s)
       try { await s.driver.interrupt() } finally { s.pusher.finishDrainingTurn(draining) }
     }
     await s.transcript?.save()

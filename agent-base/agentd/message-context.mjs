@@ -142,6 +142,24 @@ function startBlock(value) {
   return `${platformLine('start of the conversation')}\n${escapePlatformLines(escapeSpeakerLines(text))}\n${platformLine('end')}\n\n`
 }
 
+// aboutBlock is what the platform says about this one message (#2786): that it was
+// written in Teams, and what that means for the answer. Between the same two kinds
+// of lines, for the harness alone. Never cut, since half a name in it could not be
+// hidden from a model provider: too much of it refuses the message.
+const MAX_ABOUT = 32_000
+function aboutBlock(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (!text) return ''
+  if (text.length > MAX_ABOUT) throw new Error('too much about a message')
+  return `${platformLine('about this message')}\n${escapePlatformLines(escapeSpeakerLines(text))}\n${platformLine('end')}\n\n`
+}
+
+// cleanVia is where a message was written when that was not in a chat client, ''
+// for anything that is no such name.
+export function cleanVia(value) {
+  return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value) ? value : ''
+}
+
 // options.attributed marks a shared chat's message (#1784): options.speaker
 // (a cleaned author, null for a message no member sent) leads the prompt
 // with speakerLine, and the text's own "[From:" lines are escaped.
@@ -149,6 +167,7 @@ function startBlock(value) {
 // itself: platformLine leads it and nothing in it is escaped. Every other
 // message has its "[Platform:" lines escaped. options.start is what comes
 // before the text for the harness alone (startBlock); `started` says it is there.
+// options.about is what it is told about this message (aboutBlock).
 export function prepareMessage(text, requestedAttachments, options = {}) {
   if (typeof text !== 'string') throw new Error('missing text')
   if (requestedAttachments != null && !Array.isArray(requestedAttachments)) throw new Error('attachments must be an array')
@@ -162,7 +181,7 @@ export function prepareMessage(text, requestedAttachments, options = {}) {
   const attributed = !platform && (options.attributed === true || !!options.speaker)
   const speaker = platform ? platformLine(options.platform) : speakerLine(options.speaker)
   const start = startBlock(platform ? '' : options.start)
-  const lead = (speaker ? `${speaker}\n` : '') + timeLine(options.turnTime) + start
+  const lead = (speaker ? `${speaker}\n` : '') + timeLine(options.turnTime) + start + aboutBlock(platform ? '' : options.about)
   const started = start ? { started: true } : {}
   let body = visibleText
   if (!platform) body = escapePlatformLines(attributed ? escapeSpeakerLines(visibleText) : visibleText)

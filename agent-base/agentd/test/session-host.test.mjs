@@ -109,6 +109,145 @@ test('what the platform says at the start goes to the model before the message a
   assert.equal(platform.of('st', 'sdk.result').length, 1, 'it is one turn')
 })
 
+test('a message says where it was written, and what is said about it goes to the model alone', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'Morning.'
+  assert.equal((await c('POST', '/s/via/v1/sessions', platform.spec('via'))).status, 201)
+  const took = await c('POST', '/s/via/v1/sessions/via/messages',
+    { text: 'Good morning', about: 'Written in Teams.', via: 'teams', message_id: 'lmsg_1', author: { id: 'alice' } })
+  assert.equal(took.status, 202)
+  await platform.idle('via')
+  assert.deepEqual(texts(platform.completions.at(-1).body), [
+    'user: [Platform: about this message]\nWritten in Teams.\n[Platform: end]\n\nGood morning',
+  ])
+  const [said] = platform.of('via', 'message.context')
+  assert.deepEqual([said.payload.text, said.payload.via, said.payload.message_id], ['Good morning', 'teams', 'lmsg_1'])
+  assert.doesNotMatch(JSON.stringify(platform.events.get('via')), /Written in Teams/)
+})
+
+// Which message each answer is (#2786), against the real SDK. said is what ended
+// a message, in order: [id, how, what was said].
+const write = (c, session, id, text) => c('POST', `/s/${session}/v1/sessions/${session}/messages`, { text, ...(id ? { message_id: id } : {}) })
+const ended = (session) => (platform.events.get(session) || []).flatMap((e) => {
+  const p = e.payload
+  if (e.type === 'sdk.assistant' && p.input_end) return [[p.input_id, p.input_end, p.message.content.map((b) => b.text).join('')]]
+  if (e.type === 'sdk.result') return [[p.input_id, p.subtype, p.result]]
+  if (e.type === 'turn.completed' && p.canceled_inputs) return [[p.canceled_inputs.join(), 'canceled', '']]
+  return []
+})
+const lastSaid = (body) => texts(body).at(-1)
+const summarizes = (body) => !body.tools?.length
+
+// gated answers a message only once open() was called.
+function gate() {
+  let open
+  const opened = new Promise((resolve) => { open = resolve })
+  return { opened, open }
+}
+
+for (const [how, failed] of [
+  ['an overflow', { refuse: "This model's maximum context length is 100000 tokens. However, your messages resulted in 120000 tokens." }],
+  ['a cut-off answer', { cut: 'The answer to the' }],
+]) {
+  test(`${how} pi recovers from is no result, and the answer after it names the same message`, async () => {
+    const { call: c } = await startHost()
+    const session = how === 'an overflow' ? 'recover' : 'recover-cut'
+    platform.reply = () => 'Noted.'
+    await c('POST', `/s/${session}/v1/sessions`, platform.spec(session))
+    await write(c, session, '', 'Hello')
+    await platform.idle(session)
+    await write(c, session, '', 'A long story. ' + 'word '.repeat(30_000))
+    await platform.idle(session, 2)
+
+    const first = gate()
+    let failures = 0
+    platform.reply = async (body) => {
+      if (summarizes(body)) return 'A summary.'
+      if (lastSaid(body).includes('question B')) return 'Answer B.'
+      if (failures++ > 0) return 'Answer A.'
+      await first.opened
+      return failed
+    }
+    assert.equal((await write(c, session, 'a', 'question A')).status, 202)
+    await platform.wait('the first question', () => failures === 1)
+    // A cut-off answer is gone on with only when nothing waits behind it.
+    if (failed.refuse) assert.equal((await write(c, session, 'b', 'question B')).status, 202)
+    first.open()
+    await platform.idle(session, 3)
+    if (!failed.refuse) await write(c, session, 'b', 'question B')
+    await platform.wait('both answers', () => ended(session).some(([id, end]) => id === 'b' && end === 'success'))
+    assert.ok(platform.of(session, 'context.compacted').length > 0, 'pi compacted by itself')
+    const answers = ended(session).slice(4)
+    assert.deepEqual(answers.filter(([, end]) => end === 'answered'), [['a', 'answered', 'Answer A.'], ['b', 'answered', 'Answer B.']])
+    assert.ok(answers.every(([id, end, text]) => end !== 'error_during_execution' && text === (id === 'a' ? 'Answer A.' : 'Answer B.')), JSON.stringify(answers))
+  })
+}
+
+test('a cut-off answer pi leaves for the next message is the result of its own', async () => {
+  const { call: c } = await startHost()
+  const first = gate()
+  let asked = 0
+  platform.reply = async (body) => {
+    if (lastSaid(body).includes('question B')) return 'Answer B.'
+    asked++
+    await first.opened
+    return { cut: 'The answer to' }
+  }
+  await c('POST', '/s/cut/v1/sessions', platform.spec('cut'))
+  await write(c, 'cut', 'a', 'question A')
+  await platform.wait('the question', () => asked === 1)
+  await write(c, 'cut', 'b', 'question B')
+  first.open()
+  await platform.wait('both results', () => platform.of('cut', 'sdk.result').some((e) => e.payload.input_id === 'b'))
+  // A result waits until the conversation is saved, so the next answer may come first.
+  assert.deepEqual(ended('cut').sort(), [['a', 'success', 'The answer to'], ['b', 'answered', 'Answer B.'], ['b', 'success', 'Answer B.']])
+})
+
+test('an error that stays one names its message, and the next message is answered as itself', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => ({ refuse: 'no such thing' })
+  await c('POST', '/s/wrong/v1/sessions', platform.spec('wrong'))
+  await write(c, 'wrong', 'a', 'question A')
+  await platform.idle('wrong')
+  platform.reply = () => 'Answer B.'
+  await write(c, 'wrong', 'b', 'question B')
+  await platform.idle('wrong', 2)
+  assert.deepEqual(ended('wrong').map(([id, end]) => [id, end]), [['a', 'error_during_execution'], ['b', 'answered'], ['b', 'success']])
+})
+
+test('what a stop cancels is named and never runs, also one pi was about to begin', async () => {
+  const { call: c } = await startHost()
+  const never = gate()
+  platform.reply = async (body) => {
+    if (!lastSaid(body).includes('question C')) await never.opened
+    return 'Answer C.'
+  }
+  await c('POST', '/s/stop/v1/sessions', platform.spec('stop'))
+  const asked = () => platform.completions.filter((x) => x.session === 'stop').map((x) => lastSaid(x.body))
+  await write(c, 'stop', 'a', 'question A')
+  await platform.wait('the question', () => asked().length === 1)
+  await write(c, 'stop', 'b', 'question B')
+  const stopped = c('POST', '/s/stop/v1/sessions/stop/interrupt')
+  // Written while the stop is under way: it isn't what was stopped.
+  await platform.wait('the stop', () => platform.of('stop', 'turn.completed').length === 1)
+  const next = write(c, 'stop', 'c', 'question C')
+  assert.equal((await stopped).status, 202)
+  assert.equal((await next).status, 202)
+  await platform.idle('stop')
+  assert.deepEqual(ended('stop'), [['a,b', 'canceled', ''], ['c', 'answered', 'Answer C.'], ['c', 'success', 'Answer C.']])
+
+  // Stopped at once, before pi has begun with it.
+  platform.reply = (body) => (lastSaid(body).includes('question E') ? 'Answer E.' : 'Never asked for.')
+  const [took, stop] = await Promise.all([write(c, 'stop', 'd', 'question D'), c('POST', '/s/stop/v1/sessions/stop/interrupt')])
+  assert.deepEqual([took.status, stop.status], [202, 202])
+  if (!ended('stop').some(([id]) => id === 'd')) await c('POST', '/s/stop/v1/sessions/stop/interrupt')
+  await write(c, 'stop', 'e', 'question E')
+  await platform.wait('the last answer', () => ended('stop').some(([id, end]) => id === 'e' && end === 'success'))
+  assert.deepEqual(ended('stop').slice(3).filter(([id]) => id !== 'd'), [['e', 'answered', 'Answer E.'], ['e', 'success', 'Answer E.']])
+  assert.ok(!asked().some((q) => q.includes('question B')), 'the queued one ran after all')
+  never.open()
+})
+
 test('only the tools the session was given exist, and calls go out as that session', async () => {
   const { call: c } = await startHost()
   platform.reply = (body) => (body.messages.at(-1).role === 'tool' ? 'Found it.' : { tool: 'mcp__zwrm__lookup', args: { q: 'opening hours' } })

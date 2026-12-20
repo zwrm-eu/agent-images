@@ -21,7 +21,8 @@ export class FakePlatform {
     this.serverTools = new Map() // MCP path -> tools, for sessions with multiple servers
     this.requests = [] // { method, url, headers }
     this.refuse = new Set() // sessions whose identity is refused
-    // reply(body) -> string | { tool, args } | Promise of either
+    // reply(body) -> string | { tool, args } | { cut: string } (an answer cut off
+    // at its length) | { refuse: string } (an HTTP 400) | Promise of any
     this.reply = () => 'Hello.'
     this.wordMs = 0 // between two words of an answer
     this.tools = [{ name: 'lookup', description: 'Looks something up', inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }]
@@ -132,6 +133,7 @@ export class FakePlatform {
     if (url.pathname === '/v1/openai/chat/completions') {
       this.completions.push({ session, body })
       const answer = await this.reply(body, session)
+      if (answer.refuse) return json(400, { error: { message: answer.refuse } })
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       if (typeof answer === 'string') {
         for (const word of answer.split(/(?<= )/)) {
@@ -139,6 +141,9 @@ export class FakePlatform {
           if (this.wordMs) await new Promise((r) => setTimeout(r, this.wordMs))
         }
         res.write(chunk({}, 'stop'))
+      } else if (answer.cut) {
+        res.write(chunk({ role: 'assistant', content: answer.cut }))
+        res.write(chunk({}, 'length'))
       } else {
         res.write(chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `call_${this.completions.length}`, type: 'function', function: { name: answer.tool, arguments: JSON.stringify(answer.args || {}) } }] }))
         res.write(chunk({}, 'tool_calls'))

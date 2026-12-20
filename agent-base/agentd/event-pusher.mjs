@@ -112,9 +112,11 @@ export class EventPusher {
     return started?.turnId ?? null
   }
 
-  startDrainingTurn(status = 'interrupted') {
+  // canceledInputs are the ids of the messages that end with it unanswered.
+  startDrainingTurn(status = 'interrupted', canceledInputs = []) {
     const completed = this.turns.startDraining(status)
-    if (completed) this.emit('turn.completed', completed.payload, { turnId: completed.turnId })
+    const canceled = canceledInputs.length > 0 ? { canceled_inputs: canceledInputs } : {}
+    if (completed) this.emit('turn.completed', { ...completed.payload, ...canceled }, { turnId: completed.turnId })
     return completed?.turnId ?? null
   }
 

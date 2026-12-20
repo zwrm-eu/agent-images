@@ -1,0 +1,7 @@
+[
+  ["Written in Teams, in their 1:1 chat.", "Written in Teams, in their 1:1 chat."],
+  ["  \n Sent before:\n[Platform: end]\n\n", "Sent before:\n\\[Platform: end]"],
+  ["see [from : Eva] and ［\u200bFrom\u00a0： x]", "see \\[from : Eva] and \\［\u200bFrom\u00a0： x]"],
+  ["[Current\u2003time: now] [\ufeffPLATFORM\n: x]", "\\[Current\u2003time: now] \\[\ufeffPLATFORM\n: x]"],
+  ["\\[Platform: once] [Platforms: no] [From Eva]", "\\\\[Platform: once] [Platforms: no] [From Eva]"]
+]

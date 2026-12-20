@@ -79,6 +79,10 @@ const TOOL_SEARCH = 'tool_search'
 const TOOL_SEARCH_DEFAULT_LIMIT = 5
 const TOOL_SEARCH_MAX_LIMIT = 8
 
+// How long an interrupt waits for prompts pi is still preparing, which takes it
+// a moment.
+const PREPARE_WAIT_MS = 5000
+
 // Belt only, and deliberately NOT kept in lockstep with state.PiModels[0] —
 // that is now z-ai/glm-5.2 (lyceum), and hardcoding a second vendor's model as
 // the daemon's last resort would make the belt itself unrunnable on a
@@ -472,6 +476,21 @@ export async function createPiDriver(s, spec, h) {
   // fail the session.
   let abortGen = 0
   let isolatedPrompt = null
+  // Which message pi works on (#2786). One run can answer several, as pi takes
+  // the next queued one within it, so whatever ends a message names its id: the
+  // answer itself (input_end on the assistant message), the result of the run
+  // that ended on it, or the interrupt (cancelInputs). inputs are the ones pi
+  // has yet to take up, input is the one it took up last.
+  const inputs = []
+  let input = null
+  // The end of a run on an error or a cut-off answer, until pi is known not to
+  // compact and go on by itself: then it was no result.
+  let heldEnd = null
+  // Prompts pi still prepares, where abort() doesn't reach them, and messages
+  // that came while an interrupt was under way.
+  const preparing = new Set()
+  const waiting = []
+  let interrupting = 0
   let savedModel = null
 
   // The SDK uses this selection for preflight, compaction, retries and every
@@ -523,7 +542,37 @@ export async function createPiDriver(s, spec, h) {
     return serial
   }
 
-  async function emitResult(messages, startTurns, startMS) {
+  // takeInput notes the message pi takes up: the first with its words, else the
+  // next in line, as pi may have expanded them.
+  function takeInput(message) {
+    const text = typeof message.content === 'string' ? message.content
+      : (message.content || []).filter((c) => c?.type === 'text').map((c) => c.text).join('')
+    const next = inputs.splice(Math.max(inputs.findIndex((i) => i.text === text), 0), 1)[0]
+    // pi goes on to the next message after an answer that was cut off: the run
+    // has no result of its own for that one.
+    if (input && !input.over && input.last) endInput(runEnd([input.last]))
+    input = next || null
+  }
+
+  function runEnd(messages) {
+    return { gen: abortGen, messages, startTurns: cycleStartTurns, startMS: cycleStartMS || Date.now(), input }
+  }
+
+  // endInput reports a run's end as the result of the message it was on.
+  function endInput(end) {
+    if (end.gen !== abortGen) return
+    if (end.input) end.input.over = true
+    chain(() => emitResult(end))
+  }
+
+  // releaseEnd reports a held one: pi doesn't go on with it.
+  function releaseEnd() {
+    const end = heldEnd
+    heldEnd = null
+    if (end) endInput(end)
+  }
+
+  async function emitResult({ messages, startTurns, startMS, input: ended }) {
     if (finished) return
     const stats = session.getSessionStats()
     const cost = Math.max(0, (stats.cost || 0) - costBaseline)
@@ -548,14 +597,17 @@ export async function createPiDriver(s, spec, h) {
     // sdk.result for session-plane runs (#888); the pi session file must
     // survive that.
     await h.syncToDisk()
-    s.pusher.emit('sdk.result', resultPayload({
-      subtype: s.lastResult.subtype,
-      resultText: turnError || (spoken() ? visibleText(lastAssistantText(messages)) : lastAssistantText(messages)),
-      costUSD: cost,
-      usage,
-      numTurns: s.lastResult.num_turns,
-      durationMS: s.lastResult.duration_ms,
-    }))
+    s.pusher.emit('sdk.result', {
+      ...resultPayload({
+        subtype: s.lastResult.subtype,
+        resultText: turnError || (spoken() ? visibleText(lastAssistantText(messages)) : lastAssistantText(messages)),
+        costUSD: cost,
+        usage,
+        numTurns: s.lastResult.num_turns,
+        durationMS: s.lastResult.duration_ms,
+      }),
+      ...(ended?.id ? { input_id: ended.id } : {}),
+    })
     // Context usage (#1553): the last assistant call's request size (its
     // input plus cache reads/writes plus output) against the model's window.
     const last = (messages || []).findLast((m) => m?.role === 'assistant' && m.usage)
@@ -618,9 +670,13 @@ export async function createPiDriver(s, spec, h) {
     try {
       switch (ev.type) {
         case 'agent_start':
+          releaseEnd()
           cycleGen = abortGen
           cycleStartMS = Date.now()
           cycleStartTurns = turnEnds
+          break
+        case 'message_start':
+          if (ev.message?.role === 'user') takeInput(ev.message)
           break
         case 'message_update': {
           const p = partialPayload(ev.assistantMessageEvent)
@@ -646,6 +702,15 @@ export async function createPiDriver(s, spec, h) {
               Object.assign(payload, s.isolatedInput.origin)
               spokenAssistant(payload, s.isolatedInput)
             }
+            if (input?.id) payload.input_id = input.id
+            if (input && !input.canceled) {
+              input.last = ev.message
+              // Complete and calling no tool: pi never goes on with it.
+              if (ev.message.stopReason === 'stop' && !ev.message.content?.some((c) => c?.type === 'toolCall')) {
+                input.over = true
+                payload.input_end = 'answered'
+              }
+            }
             // An errored call that produced no content at all has nothing
             // the timeline can render — it used to surface as a raw-JSON
             // fallback card (#1363). Drop it: the failure reaches the user
@@ -667,13 +732,14 @@ export async function createPiDriver(s, spec, h) {
         case 'agent_end': {
           if (ev.willRetry) break // the SDK retries this cycle; not a result
           if (cycleGen !== abortGen) break // interrupted cycle: no result (claude parity)
-          const messages = ev.messages || []
-          const startTurns = cycleStartTurns
-          const startMS = cycleStartMS || Date.now()
-          chain(() => emitResult(messages, startTurns, startMS))
+          const end = runEnd(ev.messages || [])
+          const stop = end.messages.findLast((m) => m?.role === 'assistant')?.stopReason
+          if (stop === 'error' || stop === 'length') heldEnd = end
+          else endInput(end)
           break
         }
         case 'agent_settled':
+          releaseEnd()
           // The SDK's own "nothing left to do": no active run, retry, or
           // queued continuation. Chained behind any pending result emit.
           chain(async () => {
@@ -683,7 +749,7 @@ export async function createPiDriver(s, spec, h) {
             if (hosted) await h.syncToDisk()
             // A message taken while the result was being saved has started a
             // run of its own by now, which reports idle itself.
-            if (!session.isIdle) return
+            if (!session.isIdle || preparing.size > 0 || waiting.length > 0) return
             idle()
           })
           break
@@ -694,6 +760,10 @@ export async function createPiDriver(s, spec, h) {
           // The driver's own compact() is the only source of a manual one
           // (the platform reserves /compact on every text route).
           if (compacting) break
+          // After an overflow or a cut-off answer pi goes on with the same
+          // message, unless the compaction failed.
+          if (ev.willRetry) heldEnd = null
+          else releaseEnd()
           if (ev.aborted || ev.errorMessage) {
             h.log(`pi compaction (${ev.reason}) did not complete: ${ev.errorMessage || 'aborted'}`)
             break
@@ -715,31 +785,43 @@ export async function createPiDriver(s, spec, h) {
     }
   })
 
-  // doPrompt delivers a message. streamingBehavior comes from the SDK's OWN
-  // streaming state at call time (the driver has no reliable proxy), and the
-  // preflight race — prompt A accepted but not yet "streaming" when B
-  // arrives — surfaces as an "already processing" throw that is retried as a
-  // followUp (bounded), not treated as a session failure.
-  function doPrompt(text, retriesLeft = 2) {
+  // doPrompt delivers a message: pi starts a run with it, or queues it behind
+  // the one under way (followUp, which it ignores while idle). Until pi has done
+  // either, abort() doesn't reach it, so a message canceled meanwhile is stopped
+  // as soon as it starts; one queued by then is cleared by interrupt().
+  function doPrompt(next, opts = { streamingBehavior: 'followUp' }) {
     const myGen = abortGen
-    const opts = session.isStreaming ? { streamingBehavior: 'followUp' } : undefined
-    session.prompt(text, opts).catch((err) => {
-      if (abortGen !== myGen || finished) return
-      const msg = String(err?.message || err)
-      if (retriesLeft > 0 && /already processing|streamingBehavior/i.test(msg)) {
-        session.prompt(text, { streamingBehavior: 'followUp' }).catch((err2) => {
-          if (abortGen !== myGen || finished) return
-          const msg2 = String(err2?.message || err2)
-          if (retriesLeft > 1 && /already processing|streamingBehavior/i.test(msg2)) {
-            doPrompt(text, 0)
-            return
-          }
-          chain(() => fail(err2))
-        })
-        return
-      }
-      chain(() => fail(err))
+    inputs.push(next)
+    let prepared
+    const ready = new Promise((resolve) => { prepared = resolve })
+    preparing.add(ready)
+    const done = () => { preparing.delete(ready); prepared() }
+    return session.prompt(next.text, {
+      ...opts,
+      preflightResult: (status) => {
+        done()
+        if (status === 'started' && next.canceled) void session.abort()
+        if (status === 'handled') {
+          if (inputs.includes(next)) inputs.splice(inputs.indexOf(next), 1)
+          chain(() => { if (!finished && session.isIdle && preparing.size === 0) idle() })
+        }
+      },
+    }).catch((err) => {
+      done()
+      if (abortGen === myGen && !finished) chain(() => fail(err))
     })
+  }
+
+  // cancelInputs gives up every message that hasn't come to its end: the one pi
+  // works on and those behind it, and returns their ids. Nothing of them runs
+  // later.
+  function cancelInputs() {
+    abortGen++
+    heldEnd = null
+    const open = [...(input && !input.over ? [input] : []), ...inputs.splice(0), ...waiting.splice(0)]
+    for (const i of open) i.over = i.canceled = true
+    session.clearQueue()
+    return open.map((i) => i.id).filter(Boolean)
   }
 
   return {
@@ -777,35 +859,30 @@ export async function createPiDriver(s, spec, h) {
       }
     },
 
-    queueMessage(text) {
+    queueMessage(text, id = '') {
       if (closed || finished) return false
       if (s.isolatedInput) {
-        if (!session.isIdle || isolatedPrompt) return false
+        if (!session.isIdle || isolatedPrompt || waiting.length > 0) return false
         selectTurnModel()
-        const gen = abortGen
         spokenText = new SpokenText()
         spokenPart = 0
         h.setState(s, 'working')
         // Never use followUp here, or expand /skill and extension commands.
-        // abort() during pi's async auth preflight sees an idle session.
-        // Repeat it when this exact run starts, before the first request.
-        isolatedPrompt = session.prompt(text, {
-          expandPromptTemplates: false,
-          preflightResult: (status) => {
-            if (status === 'started' && gen !== abortGen) void session.abort()
-          },
-        }).catch((err) => {
-          if (gen === abortGen && !finished) chain(() => fail(err))
-        }).finally(() => { isolatedPrompt = null })
+        isolatedPrompt = doPrompt({ id, text }, { expandPromptTemplates: false }).finally(() => { isolatedPrompt = null })
         return true
       }
       h.setState(s, 'working')
-      doPrompt(text)
+      // Queued now, it would go with what the interrupt clears.
+      if (interrupting > 0) waiting.push({ id, text })
+      else void doPrompt({ id, text })
       return true
     },
 
+    cancelInputs,
+
     async interrupt() {
-      abortGen++
+      interrupting++
+      cancelInputs()
       const draining = isolatedPrompt
       // The SDK awaits extension handlers unconditionally — a pending gate
       // promise would deadlock abort()'s wait-for-idle. Cancel them first
@@ -814,6 +891,13 @@ export async function createPiDriver(s, spec, h) {
       h.cancelPendingPermissions(s, 'interrupted')
       try {
         await session.abort()
+        // One pi was still preparing either starts, and is stopped, or joins
+        // the queue by then.
+        if (preparing.size > 0) {
+          await Promise.race([Promise.all(preparing), new Promise((resolve) => setTimeout(resolve, PREPARE_WAIT_MS).unref())])
+          session.clearQueue()
+          await session.abort()
+        }
         if (draining) {
           await draining
           await serial
@@ -822,7 +906,9 @@ export async function createPiDriver(s, spec, h) {
         h.log(`pi interrupt failed: ${err?.message || err}`)
       }
       await h.syncToDisk()
-      if (!finished && session.isIdle) idle()
+      if (--interrupting > 0 || finished) return
+      if (waiting.length > 0) for (const next of waiting.splice(0)) void doPrompt(next)
+      else if (session.isIdle && preparing.size === 0) idle()
     },
 
     async setPermissionMode(newMode) {
