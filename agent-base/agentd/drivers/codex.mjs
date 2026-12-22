@@ -1031,7 +1031,8 @@ export async function createCodexDriver(s, spec, h) {
   // KNOWN, genuinely different connector set forfeits the thread.
   //
   // Codex freezes the developer instructions too, and that one is a privacy
-  // matter (#1832). Measured on the pinned 0.173.0: thread/resume re-sends
+  // matter (#1832). Measured on 0.173.0, and the resume half again on the
+  // pinned 0.179.0: thread/resume re-sends
   // the developer message rebuilt from the rollout and silently ignores the
   // new developerInstructions (config.developer_instructions, thread/fork and
   // a compaction after resume all fare no better: the compaction even hands

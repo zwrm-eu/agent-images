@@ -2,7 +2,7 @@
 // A scripted stand-in for `codex app-server`, used by codex-driver.test.mjs.
 //
 // It speaks the same newline-delimited JSON-RPC the real binary does (verified
-// against @openai/codex 0.177.3) and replays a scenario named by
+// against @openai/codex 0.179.0) and replays a scenario named by
 // FAKE_CODEX_SCENARIO, so the driver's turn state machine, approval gate, and
 // result contract can be tested without an API key or a network.
 
@@ -28,7 +28,7 @@ const TURN_ID = 'turn-1'
 const KNOWN = {
   'thread/start': new Set(['allowProviderModelFallback', 'approvalPolicy', 'approvalsReviewer',
     'baseInstructions', 'config', 'cwd', 'daybreakEnabled', 'daybreakProgramPropagationEnrolled', 'developerInstructions', 'dynamicTools', 'environments',
-    'ephemeral', 'experimentalRawEvents', 'historyMode', 'mockExperimentalField', 'model',
+    'ephemeral', 'experimentalRawEvents', 'historyMode', 'isolatedDynamicTools', 'mockExperimentalField', 'model',
     'modelProvider', 'multiAgentMode', 'permissions', 'personality', 'projectId',
     'runtimeWorkspaceRoots', 'sandbox', 'selectedCapabilityRoots', 'serviceName', 'serviceTier',
     'sessionStartSource', 'threadSource', 'useSearchMcp']),
@@ -48,10 +48,12 @@ const KNOWN = {
   'thread/inject_items': new Set(['items', 'threadId']),
 }
 const ENUMS = {
-  approvalPolicy: new Set(['untrusted', 'on-failure', 'on-request', 'never']),
+  // AskForApproval's string forms ('on-failure' is gone; the granular object
+  // form is never sent).
+  approvalPolicy: new Set(['untrusted', 'on-request', 'never']),
   sandbox: new Set(['read-only', 'workspace-write', 'danger-full-access']),
   // The PLATFORM ladder, which is what the driver may legitimately send. Codex
-  // itself types ReasoningEffort as an open string in 0.177.3 and validates it
+  // itself types ReasoningEffort as an open string in 0.179.0 and validates it
   // nowhere locally, so this set exists to catch the driver inventing a level,
   // not to mirror a protocol enum. ('minimal' is gone: no model in the pinned
   // lineup offers it. 'ultra' and 'persistent' are outside the

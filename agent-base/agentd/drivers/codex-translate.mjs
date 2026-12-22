@@ -290,6 +290,15 @@ export function classifyCodexError(err) {
       detail: raw,
     }
   }
+  // 0.178's limit of a managed gateway codex is routed through: whoever runs
+  // the gateway set it, so the OpenAI account is the wrong place to look.
+  if (code === 'gatewaySpendLimitExceeded') {
+    return {
+      cause: 'billing',
+      message: 'The spend limit of the gateway Codex uses was reached — ask whoever manages that gateway to raise it.',
+      detail: raw,
+    }
+  }
   if (code === 'usageLimitExceeded' || code === 'serverOverloaded' || /429|rate.?limit|overloaded/i.test(raw)) {
     return {
       cause: 'rate_limited',
@@ -333,8 +342,9 @@ export function classifyCodexError(err) {
 //
 // The set below is therefore a sanity filter, not a policy: an unrecognized
 // level is dropped rather than forwarded, because the app-server validates
-// NOTHING locally — probed against the pinned 0.173.0, a turn/start carrying
-// the literal string 'bogus-effort' is accepted and opens a turn. Dropping
+// NOTHING locally — probed against 0.173.0 and again against the pinned
+// 0.179.0, a turn/start carrying the literal string 'bogus-effort' is accepted,
+// opens a turn and goes to the model as it is. Dropping
 // falls back to the model's own default, which is the safe end of that trade.
 const CODEX_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 export function mapEffort(effort) {
@@ -371,12 +381,17 @@ export function sandboxConfigFor(mode) {
 // control plane from the agent's effective network policy). The search runs
 // on OpenAI's servers, where the VM's network policy doesn't reach.
 //
-// Verified on the pinned 0.173.0 against a recording model endpoint: with
+// Verified on 0.173.0 against a recording model endpoint: with
 // web_search "disabled" in thread/start's config, no request to the model
 // carries the web_search tool, and the same holds at thread/resume of a
 // thread started with it on, while one without it carries the tool. It wins
 // over the workspace's own config.toml (web_search = "live", [tools]
 // web_search = true, [features] web_search_request or web_search_cached).
+// Re-verified on the pinned 0.179.0, where the search is `web.run` inside
+// code mode's `exec` tool: "disabled" leaves it out of the tools a request
+// declares, at thread/start and at thread/resume of a thread started with it
+// on (the older turns' declaration stays in the history, but a call from
+// `exec` fails with "tools.web__run is not a function" and no search goes out).
 // The setting is version-sensitive (it replaced [tools] web_search):
 // re-verify it on the next pin move.
 export function webConfigFor(spec) {
@@ -391,7 +406,7 @@ export function webConfigFor(spec) {
 //
 // The shape is version-sensitive (0.111 carried a `readOnlyAccess` field that
 // 0.145 dropped), so it tracks the pinned @openai/codex in the Dockerfile;
-// re-verified against 0.173.0 (schema unchanged since 0.160.0), and must be
+// re-verified against 0.179.0 (schema unchanged since 0.160.0), and must be
 // re-verified on the next pin move.
 export function sandboxPolicyFor(mode, cwd) {
   if (mode === 'bypassPermissions') return { type: 'dangerFullAccess' }

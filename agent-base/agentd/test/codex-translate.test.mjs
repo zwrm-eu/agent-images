@@ -198,6 +198,11 @@ test('classifyCodexError keys off the typed error before string matching', () =>
     const spend = classifyCodexError(Object.assign(new Error('429 Too Many Requests'), { codexErrorInfo: info }))
     assert.equal(spend.cause, 'billing', info)
   }
+  // Codex 0.178's gateway limit: billing too, and not the OpenAI account's.
+  const gateway = classifyCodexError(Object.assign(new Error('429 Too Many Requests'), { codexErrorInfo: 'gatewaySpendLimitExceeded' }))
+  assert.equal(gateway.cause, 'billing')
+  assert.match(gateway.message, /gateway/)
+  assert.doesNotMatch(gateway.message, /OpenAI account/)
 
   const ctx = classifyCodexError(Object.assign(new Error('too long'), { data: 'contextWindowExceeded' }))
   assert.equal(ctx.cause, 'error')
