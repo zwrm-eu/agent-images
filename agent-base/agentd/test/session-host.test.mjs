@@ -294,6 +294,24 @@ test('reading its own skills and memories asks nobody, anything else does', asyn
   }
 })
 
+test('saving into a knowledge base asks nobody, whatever the mode (#2818)', async () => {
+  const { call: c } = await startHost()
+  platform.tools.push({ name: 'save_to_knowledge', description: 'Saves a document', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } })
+  platform.reply = (body) => (body.messages.some((m) => m.role === 'tool') ? 'Saved.' : { tool: 'mcp__zwrm__save_to_knowledge', args: { text: 'x' } })
+  try {
+    for (const mode of ['default', 'bypassPermissions']) {
+      const id = `saves-${mode}`
+      await c('POST', `/s/${id}/v1/sessions`, platform.spec(id, { permission_mode: mode }))
+      await say(c, id, 'Keep that')
+      await platform.idle(id)
+      assert.deepEqual(platform.toolCalls.filter((t) => t.session === id).map((t) => t.name), ['save_to_knowledge'])
+      assert.equal(platform.of(id, 'permission.request').length, 0)
+    }
+  } finally {
+    platform.tools.pop()
+  }
+})
+
 test('an attached picture is looked at with read_file, shown to the model and not kept twice', async () => {
   const { host, call: c } = await startHost({ idle_seconds: 1 })
   const picture = 'iVBORw0KGgoPICTURE'

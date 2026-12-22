@@ -127,6 +127,11 @@ const HOSTED_READS = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_memory', READ_FI
 // the control plane otherwise (its mcpserver/research.go).
 const RESEARCH_TOOL = 'mcp__zwrm__research'
 
+// Saves into a knowledge base (its mcpserver/knowledge_documents.go, #2818). Nobody
+// is asked before a save, in any mode: which knowledge bases an agent may save
+// into, and that a person's document stays as it is, the control plane decides.
+const SAVE_KNOWLEDGE_TOOL = 'mcp__zwrm__save_to_knowledge'
+
 // createPiDriver constructs the driver asynchronously (the pi SDK's session
 // creation is async, unlike claude's query()). Throws with .status for
 // client-caused failures; the caller owns not publishing a half-built session.
@@ -254,7 +259,8 @@ export async function createPiDriver(s, spec, h) {
   // Nor does reading the session's own skills and memories, which with a
   // computer lie there as files the model has been shown.
   // A deep research (#2511) was the person's own wish, so its rounds don't ask.
-  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, RESEARCH_TOOL, ...(hosted ? HOSTED_READS : [])])
+  // Nor does saving into a knowledge base (#2818).
+  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, RESEARCH_TOOL, SAVE_KNOWLEDGE_TOOL, ...(hosted ? HOSTED_READS : [])])
   const spoken = () => s.isolatedInput?.origin.source === 'voice'
 
   // The gate extension is registered unconditionally and consults `mode` at
