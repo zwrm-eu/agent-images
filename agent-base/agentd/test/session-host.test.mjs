@@ -124,6 +124,17 @@ test('a message says where it was written, and what is said about it goes to the
   const [said] = platform.of('via', 'message.context')
   assert.deepEqual([said.payload.text, said.payload.via, said.payload.message_id], ['Good morning', 'teams', 'lmsg_1'])
   assert.doesNotMatch(JSON.stringify(platform.events.get('via')), /Written in Teams/)
+
+  // Nor does a platform message show what is said about it (#2828).
+  const result = await c('POST', '/s/via/v1/sessions/via/messages',
+    { text: 'The offer is done.', about: 'They wrote in GREEN-OWL.', source: 'platform', platform_kind: 'task results', message_id: 'dlv_1' })
+  assert.equal(result.status, 202)
+  await platform.idle('via', 2)
+  assert.equal(texts(platform.completions.at(-1).body).at(-1),
+    'user: [Platform: task results]\n[Platform: about this message]\nThey wrote in GREEN-OWL.\n[Platform: end]\n\nThe offer is done.')
+  const shown = platform.of('via', 'message.context').at(-1)
+  assert.deepEqual([shown.payload.text, shown.payload.platform_kind], ['The offer is done.', 'task results'])
+  assert.doesNotMatch(JSON.stringify(platform.events.get('via')), /GREEN-OWL|about this message/)
 })
 
 // Which message each answer is (#2786), against the real SDK. said is what ended

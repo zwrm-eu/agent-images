@@ -167,7 +167,7 @@ export function cleanVia(value) {
 // itself: platformLine leads it and nothing in it is escaped. Every other
 // message has its "[Platform:" lines escaped. options.start is what comes
 // before the text for the harness alone (startBlock); `started` says it is there.
-// options.about is what it is told about this message (aboutBlock).
+// options.about is what it is told about this message (aboutBlock), a platform one too.
 export function prepareMessage(text, requestedAttachments, options = {}) {
   if (typeof text !== 'string') throw new Error('missing text')
   if (requestedAttachments != null && !Array.isArray(requestedAttachments)) throw new Error('attachments must be an array')
@@ -181,7 +181,7 @@ export function prepareMessage(text, requestedAttachments, options = {}) {
   const attributed = !platform && (options.attributed === true || !!options.speaker)
   const speaker = platform ? platformLine(options.platform) : speakerLine(options.speaker)
   const start = startBlock(platform ? '' : options.start)
-  const lead = (speaker ? `${speaker}\n` : '') + timeLine(options.turnTime) + start + aboutBlock(platform ? '' : options.about)
+  const lead = (speaker ? `${speaker}\n` : '') + timeLine(options.turnTime) + start + aboutBlock(options.about)
   const started = start ? { started: true } : {}
   let body = visibleText
   if (!platform) body = escapePlatformLines(attributed ? escapeSpeakerLines(visibleText) : visibleText)
