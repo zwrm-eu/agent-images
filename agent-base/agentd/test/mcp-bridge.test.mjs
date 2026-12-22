@@ -10,7 +10,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { z } from 'zod'
-import { mapMCPResult, toolDefinitionFor } from '../drivers/mcp-bridge.mjs'
+import { TOOL_CALL_META, mapMCPResult, toolDefinitionFor } from '../drivers/mcp-bridge.mjs'
 
 test('mapMCPResult maps text content and empty results', () => {
   const r = mapMCPResult({ content: [{ type: 'text', text: 'hello' }] })
@@ -84,6 +84,7 @@ function statelessMCPServer(requests) {
     req.on('data', (c) => { body += c })
     req.on('end', () => {
       const msg = JSON.parse(body)
+      requests.at(-1).msg = msg
       if (msg.id === undefined) {
         res.writeHead(202)
         return res.end()
@@ -138,6 +139,24 @@ test('bearer rides every request; dead servers degrade; abort rejects fast', asy
   } finally {
     bridge.close()
     srv.close()
+  }
+})
+
+test('the platform alone hears which call of the model a request makes (#2823)', async () => {
+  const seen = { zwrm: [], other: [] }
+  const servers = Object.values(seen).map(statelessMCPServer)
+  await Promise.all(servers.map((s) => new Promise((r) => s.listen(0, '127.0.0.1', r))))
+  const [zwrm, other] = servers.map((s) => ({ type: 'http', url: `http://127.0.0.1:${s.address().port}/mcp` }))
+  const bridge = await buildBridgedTools({ zwrm, other }, () => {})
+  const meta = (requests) => requests.filter((r) => r.msg?.method === 'tools/call').map((r) => r.msg.params._meta?.[TOOL_CALL_META])
+  try {
+    for (const t of bridge.tools) await t.execute('toolu_1', {})
+    await bridge.tools.find((t) => t.name === 'mcp__zwrm__ping').execute('toolu_2', {})
+    assert.deepEqual(meta(seen.zwrm), ['toolu_1', 'toolu_2'])
+    assert.deepEqual(meta(seen.other), [undefined])
+  } finally {
+    bridge.close()
+    servers.forEach((s) => s.close())
   }
 })
 

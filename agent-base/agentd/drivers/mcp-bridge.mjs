@@ -91,8 +91,8 @@ export function toolDefinitionFor(slug, tool, call, opts = {}) {
     description: tool.description || `${tool.name} (via ${slug})`,
     parameters: tool.inputSchema || { type: 'object', properties: {} },
     ...(opts.deferred ? { exposure: 'deferred', namespace: { name: `mcp__${slug}` } } : {}),
-    async execute(_toolCallId, params, signal) {
-      return mapMCPResult(await call(tool.name, params, signal))
+    async execute(toolCallId, params, signal) {
+      return mapMCPResult(await call(tool.name, params, signal, toolCallId))
     },
   }
 }
@@ -148,6 +148,12 @@ async function connectServer(slug, cfg, opts = {}) {
 // stdio servers (#1676, e.g. a browser template's browser): they are what
 // the template is for.
 const PLATFORM_SERVER = 'zwrm'
+
+// The _meta key that tells the platform's own server which of the model's calls a
+// request makes (#2823): the id of the call's tool_use block in the session's
+// events. A request sent again after a lost connection carries the same one, so the
+// platform does once what was asked for once. Nobody else's server is told.
+export const TOOL_CALL_META = 'eu.zwrm/tool_call_id'
 
 // The connector tool definitions (name, description and input schema, as
 // JSON) declared to the model with every request are kept within a budget
@@ -264,7 +270,7 @@ export async function buildBridgedTools(servers, log, opts = {}) {
 
 // connectServers is the harness-neutral half of the bridge: it connects every
 // server, lists its tools, and returns one entry per server carrying the raw
-// MCP tool listings plus a `call(toolName, args, signal)` with the reconnect
+// MCP tool listings plus a `call(toolName, args, signal, callId)` with the reconnect
 // and side-effect-safety rules above. Each harness renders those listings into
 // its own tool shape — pi ToolDefinitions here, codex DynamicToolSpecs in
 // codex-tools.mjs — so the transport, failure, and retry semantics stay in one
@@ -275,8 +281,12 @@ export async function connectServers(servers, log, opts = {}) {
   const clients = new Map() // slug -> {client, cfg, reconnecting}
   let closed = false
 
-  const callOn = (entry, toolName, args, signal) =>
-    entry.client.callTool({ name: toolName, arguments: args || {} }, undefined, { signal })
+  const callOn = (entry, toolName, args, signal, callId) =>
+    entry.client.callTool({
+      name: toolName,
+      arguments: args || {},
+      ...(entry.platform && callId ? { _meta: { [TOOL_CALL_META]: String(callId) } } : {}),
+    }, undefined, { signal })
 
   // Per-server budget for connect + list: the daemon's create handler runs
   // inline under the CP's 15s HTTP timeout, and a blackholed endpoint must
@@ -311,13 +321,13 @@ export async function connectServers(servers, log, opts = {}) {
         continue
       }
       const listed = await setupWithTimeout(() => client.listTools(), `list ${slug}`)
-      const entry = { client, cfg, reconnecting: null }
+      const entry = { client, cfg, reconnecting: null, platform: slug === PLATFORM_SERVER }
       clients.set(slug, entry)
 
-      const call = async (toolName, args, signal) => {
+      const call = async (toolName, args, signal, callId) => {
         if (closed) throw new Error('bridge closed')
         try {
-          return await callOn(entry, toolName, args, signal)
+          return await callOn(entry, toolName, args, signal, callId)
         } catch (err) {
           // Reconnect + retry ONLY for transport death, never after close/
           // abort, never for timeouts or server errors (side-effect safety).
@@ -337,7 +347,7 @@ export async function connectServers(servers, log, opts = {}) {
           }
           await entry.reconnecting
           if (closed || signal?.aborted) throw err
-          return await callOn(entry, toolName, args, signal)
+          return await callOn(entry, toolName, args, signal, callId)
         }
       }
 

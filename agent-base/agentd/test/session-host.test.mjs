@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionHost, bootedAs, unconfined } from '../session-host.mjs'
 import { FakePlatform } from './fake-platform.mjs'
+import { TOOL_CALL_META } from '../drivers/mcp-bridge.mjs'
 
 const TOKEN = 'host-token'
 let platform, dir
@@ -256,7 +257,12 @@ test('only the tools the session was given exist, and calls go out as that sessi
   await platform.idle('s2')
   const sent = platform.completions.filter((x) => x.session === 's2')
   assert.deepEqual(sent[0].body.tools.map((t) => t.function.name), ['mcp__zwrm__lookup'])
-  assert.deepEqual(platform.toolCalls.filter((t) => t.session === 's2'), [{ session: 's2', name: 'lookup', arguments: { q: 'opening hours' } }])
+  // Each names the model's call it makes, by the id the session's events have it under (#2823).
+  const called = platform.of('s2', 'sdk.assistant').flatMap((e) => e.payload.message.content).find((b) => b.type === 'tool_use')
+  assert.ok(called.id)
+  assert.deepEqual(platform.toolCalls.filter((t) => t.session === 's2'), [{
+    session: 's2', name: 'lookup', arguments: { q: 'opening hours' }, _meta: { [TOOL_CALL_META]: called.id },
+  }])
   assert.match(JSON.stringify(sent[1].body.messages), /looked up for s2/)
   const system = sent[0].body.messages.find((m) => m.role === 'system').content
   const prompt = typeof system === 'string' ? system : system.map((x) => x.text).join('')
