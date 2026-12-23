@@ -1,7 +1,7 @@
 // The session host (#2474): the one process that runs as root in a VM the
 // platform owns, where conversations of agents without a computer run. It
 // starts, limits and ends one daemon process per live conversation
-// (server.mjs with a `hosted` config) and carries everything to and from it:
+// (server.mjs with a `hosted` config; slots.mjs) and carries everything to and from it:
 //
 //   control plane ── HTTP, host token ──▶ /s/<session>/…  ──▶ its process
 //   its process ── Unix socket ──▶ /platform/…  ──▶ the platform
@@ -28,22 +28,17 @@
 import { createServer, request as httpRequest, Agent as HTTPAgent } from 'node:http'
 import { request as httpsRequest, Agent as HTTPSAgent } from 'node:https'
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { availableParallelism } from 'node:os'
 import { pathToFileURL } from 'node:url'
-import { pipeline } from 'node:stream'
 import { promisify } from 'node:util'
+import { bodyLength, log, passHeaders, relay, send, Slots } from './slots.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const DEFAULT_PORT = 9924
 const FIRST_UID = 20_000
-const START_TIMEOUT_MS = 20_000
 const CGROUP_ROOT = '/sys/fs/cgroup'
-const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'expect', 'content-length'])
-// Where a request came from is this host's to say, not a process's.
-const FROM_HEADERS = /^(x-forwarded-.*|x-real-ip|forwarded)$/
 // What one conversation is planned at, and what the host itself keeps. A
 // process may use more for a while, up to its own limit.
 export const PLANNED_MB = 76
@@ -63,10 +58,6 @@ const SPARE = 5
 const SPARE_WEIGHT = 20
 // A process's connections to the platform and to its identity.
 const MAX_CONNECTIONS = 32
-// The log lines a process may write at once and per second, and their length.
-const LOG_BURST = 200
-const LOG_PER_SECOND = 10
-const LOG_LINE = 1000
 // No conversation keeps its process longer than this, counted from when it
 // took it: one that is in use stays with its process, and one that was taken
 // over would stay forever. A spare waits as long as it has to.
@@ -76,85 +67,6 @@ const REFUSAL_RELAY_MS = 10_000
 
 const run = promisify(execFile)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const log = (...args) => console.log(new Date().toISOString(), ...args)
-
-function send(res, status, obj) {
-  if (res.headersSent) return res.destroy()
-  res.writeHead(status, { 'content-type': 'application/json' })
-  res.end(JSON.stringify(obj))
-}
-
-const passHeaders = (headers) => Object.fromEntries(Object.entries(headers).filter(([k]) => !HOP_HEADERS.has(k) && !FROM_HEADERS.test(k)))
-
-// bodyLength is how much body a request says it has, or -1 when it doesn't
-// say: a body goes on only at a declared length, so what follows it on a
-// connection is never read as something else.
-function bodyLength(req) {
-  if (req.headers['transfer-encoding'] !== undefined) return -1
-  const length = req.headers['content-length']
-  if (length === undefined) return 0
-  return /^\d{1,12}$/.test(length) ? Number(length) : -1
-}
-
-// relay passes an answer on. What can't be one is a 502 here, and so is a
-// redirect: the daemon never sends one, and whoever followed it with this
-// host's token could be led to another conversation.
-function relay(from, res) {
-  try {
-    if (from.statusCode < 200 || from.statusCode > 599 || (from.statusCode >= 300 && from.statusCode <= 399)) throw new Error(`status ${from.statusCode}`)
-    const length = from.headers['content-length']
-    res.writeHead(from.statusCode, { ...passHeaders(from.headers), ...(length === undefined ? {} : { 'content-length': length }) })
-    res.flushHeaders()
-  } catch (err) {
-    from.destroy()
-    send(res, 502, { error: `an answer that can't be passed on: ${err.message}` })
-    return false
-  }
-  pipeline(from, res, () => {})
-  return true
-}
-
-// LineLog writes a process's output to this host's log, a line at a time and
-// only so much of it. Over its budget the rest is dropped and the process
-// waits for its own output.
-class LineLog {
-  constructor(prefix, now = Date.now) {
-    this.prefix = prefix
-    this.now = now
-    this.left = LOG_BURST
-    this.at = now()
-    this.dropped = 0
-  }
-
-  attach(stream) {
-    let rest = ''
-    stream.setEncoding('utf8').on('data', (text) => {
-      const lines = (rest + text).split('\n')
-      rest = lines.pop().slice(0, LOG_LINE)
-      for (const line of lines) if (line && !this.write(line)) this.dropped++
-      if (this.dropped > 0 && this.left < 1) {
-        stream.pause()
-        setTimeout(() => stream.resume(), 1000).unref()
-      }
-    })
-    stream.on('error', () => {})
-    stream.on('end', () => { if (rest) this.write(rest) })
-  }
-
-  write(line) {
-    const now = this.now()
-    this.left = Math.min(LOG_BURST, this.left + (now - this.at) * LOG_PER_SECOND / 1000)
-    this.at = now
-    if (this.left < 1) return false
-    this.left--
-    if (this.dropped > 0) {
-      console.log(`${this.prefix()} (${this.dropped} lines left out)`)
-      this.dropped = 0
-    }
-    console.log(`${this.prefix()} ${line.slice(0, LOG_LINE)}`)
-    return true
-  }
-}
 
 function meminfoMB(key) {
   try {
@@ -164,71 +76,49 @@ function meminfoMB(key) {
   }
 }
 
-export class SessionHost {
+export class SessionHost extends Slots {
   // config: what the control plane answers (loadConfig). jail: how a process
   // is started and cleaned up after (confined, unconfined).
-  constructor(config, { dir = '/run/zwrm-sessions', jail, freeMB = () => meminfoMB('MemAvailable'), totalMB = meminfoMB('MemTotal'), startsAtOnce = availableParallelism(), now = Date.now } = {}) {
+  constructor(config, { dir = '/run/zwrm-sessions', jail, freeMB = () => meminfoMB('MemAvailable'), totalMB = meminfoMB('MemTotal'), startsAtOnce, now = Date.now } = {}) {
+    super({
+      dir,
+      jail,
+      startsAtOnce,
+      max: config.max_sessions > 0 ? config.max_sessions : Math.max(1, Math.floor((totalMB - HOST_MB) / PLANNED_MB)),
+      spare: config.spare ?? SPARE,
+    })
     this.config = config
-    this.dir = dir
-    this.jail = jail
     this.freeMB = freeMB
     // The clock a conversation's time on its process is measured by.
     this.now = now
-    this.max = config.max_sessions > 0 ? config.max_sessions : Math.max(1, Math.floor((totalMB - HOST_MB) / PLANNED_MB))
-    this.spare = config.spare ?? SPARE
     this.tokenDigest = createHash('sha256').update(config.token).digest()
     this.platform = new URL(config.platform_url)
     this.metadata = new URL(config.metadata_url)
-    this.nextSlot = 0
-    this.sessions = new Map() // session id -> slot
-    this.slots = new Set()
-    this.draining = false
-    this.startFailures = 0
-    // A start is all computing: more at once than there are CPUs would only
-    // all be ready as late as the last. The others wait in line.
-    this.startsAtOnce = startsAtOnce
-    this.starting = 0
-    this.line = []
   }
 
   // ---- processes ------------------------------------------------------------
 
-  startSlot(jail = this.jail) {
-    const n = this.nextSlot++
+  equip(slot) {
     // A user id is used once while the host runs, so nothing a process left
     // behind could ever belong to a later one.
-    const slot = { n, jail, uid: FIRST_UID + n, dir: `${this.dir}/${n}`, token: randomBytes(24).toString('hex'), session: '', exited: false, killed: false, takenAt: 0, requests: 0, identities: 10, identitiesAt: Date.now() }
-    slot.socket = `${slot.dir}/agentd.sock`
+    slot.uid = FIRST_UID + slot.n
+    slot.takenAt = 0
+    slot.requests = 0
+    slot.identities = 10
+    slot.identitiesAt = Date.now()
     slot.upstream = `${slot.dir}/up.sock`
     // Its own connections to the platform: what goes wrong on one is its own
     // conversation's alone.
     slot.agent = new (this.platform.protocol === 'https:' ? HTTPSAgent : HTTPAgent)({ keepAlive: true, maxSockets: MAX_CONNECTIONS })
-    slot.gone = new Promise((resolve) => { slot.resolveGone = resolve })
-    this.slots.add(slot)
-    slot.ready = this.boot(slot).catch((err) => {
-      this.kill(slot, `it did not start: ${err.message}`)
-      if (!slot.child) void this.finish(slot, err.message)
-      throw err
-    })
-    slot.ready.catch(() => {})
-    return slot
   }
 
-  async boot(slot) {
-    if (this.starting < this.startsAtOnce) this.starting++
-    else await new Promise((resolve) => this.line.push(resolve))
-    try {
-      await this.launch(slot)
-    } finally {
-      const next = this.line.shift()
-      if (next) next()
-      else this.starting--
-    }
+  unequip(slot) {
+    slot.server?.close()
+    slot.server?.closeAllConnections()
+    slot.agent.destroy()
   }
 
-  async launch(slot) {
-    if (slot.killed) throw new Error('ended before it started')
-    await slot.jail.prepare(slot)
+  async furnish(slot) {
     mkdirSync(`${slot.dir}/home`, { mode: 0o700 })
     writeFileSync(`${slot.dir}/config.json`, JSON.stringify({
       token: slot.token,
@@ -253,94 +143,10 @@ export class SessionHost {
       for (const p of [`${slot.dir}/home`, `${slot.dir}/config.json`, slot.upstream]) chownSync(p, slot.uid, slot.uid)
     }
     chmodSync(slot.upstream, 0o600)
-    if (slot.killed) throw new Error('ended before it started')
-    const child = slot.jail.start(slot)
-    child.on('error', (err) => {
-      // Without a process there is no exit to wait for.
-      if (child.pid === undefined) void this.finish(slot, err.message)
-      else log(`slot ${slot.n}: ${err.message}`)
-    })
-    child.on('exit', (code, signal) => void this.finish(slot, signal || `exit ${code}`))
-    slot.child = child
-    const lines = new LineLog(() => `[${slot.n}${slot.session ? ' ' + slot.session : ''}]`)
-    for (const stream of [child.stdout, child.stderr]) if (stream) lines.attach(stream)
-    const deadline = Date.now() + START_TIMEOUT_MS
-    for (;;) {
-      if (slot.exited) throw new Error('the process ended while starting')
-      if (existsSync(slot.socket) && await this.ping(slot)) break
-      if (Date.now() > deadline) throw new Error('the process did not start in time')
-      await sleep(25)
-    }
-    this.startFailures = 0
   }
 
-  ping(slot) {
-    return new Promise((resolve) => {
-      const req = httpRequest({ socketPath: slot.socket, path: '/healthz', headers: { authorization: `Bearer ${slot.token}` }, timeout: 2000 }, (res) => {
-        res.resume()
-        resolve(res.statusCode === 200)
-      })
-      req.on('error', () => resolve(false))
-      req.on('timeout', () => req.destroy())
-      req.end()
-    })
-  }
-
-  // finish is the end of a process, once: its conversation is free to start
-  // again at once, its place only when nothing of it is left.
-  async finish(slot, how) {
-    if (slot.exited) return
-    slot.exited = true
-    if (slot.jail.ranOutOfMemory(slot)) how = 'out of memory'
-    // Why this host ended it, when it did.
-    if (slot.endedFor && how !== 'out of memory') how = `${how}: ${slot.endedFor}`
-    slot.how = how
-    if (slot.session) {
-      if (this.sessions.get(slot.session) === slot) this.sessions.delete(slot.session)
-      log(`session ${slot.session}: its process ended (${how})`)
-    } else if (!slot.killed) {
-      log(`slot ${slot.n}: a spare process ended (${how})`)
-    }
-    if (!slot.session && !this.draining) this.startFailures++
-    slot.server?.close()
-    slot.server?.closeAllConnections()
-    slot.agent.destroy()
-    try {
-      await slot.jail.clean(slot)
-    } catch (err) {
-      log(`slot ${slot.n}: could not be cleaned up: ${err.message}`)
-    }
-    this.slots.delete(slot)
-    slot.resolveGone()
-    this.topUp()
-  }
-
-  // kill ends a process; why is said where its end is logged, and to whoever
-  // was talking to it.
-  kill(slot, why) {
-    slot.killed = true
-    slot.endedFor ||= why
-    slot.child?.kill('SIGKILL')
-  }
-
-  // topUp keeps the spare processes there. When they keep failing to start it
-  // tries more slowly instead of spinning.
-  topUp() {
-    if (this.draining || this.toppingUp) return
-    const missing = () => this.spare - [...this.slots].filter((s) => !s.session && !s.exited).length
-    if (missing() <= 0 || this.slots.size >= this.max + this.spare || this.freeMB() < MIN_FREE_MB) return
-    this.toppingUp = true
-    const delay = this.startFailures > 0 ? Math.min(30_000, 500 * 2 ** this.startFailures) : 0
-    setTimeout(async () => {
-      try {
-        if (!this.draining && missing() > 0) await this.startSlot().ready
-      } catch (err) {
-        log(`a spare process did not start: ${err.message}`)
-      } finally {
-        this.toppingUp = false
-        this.topUp()
-      }
-    }, delay)
+  hasRoom() {
+    return this.freeMB() >= MIN_FREE_MB
   }
 
   // guard ends the conversation that uses the most memory when the VM is
@@ -391,29 +197,6 @@ export class SessionHost {
       headers: { ...passHeaders(req.headers), host: this.platform.host, 'content-length': String(length) },
       agent: slot.agent,
     }), { gone: 502, why: 'the platform did not answer' })
-  }
-
-  // pass sends a request on with exactly the body it declared, and its answer
-  // back once all of it is sent: an answer may come before that, and ending
-  // there would cut the request off and look like nothing answered.
-  pass(req, res, length, out, { gone, why, onStatus = () => {} }) {
-    let refused = 0
-    out.on('response', (from) => {
-      onStatus(from.statusCode)
-      if (out.writableFinished) return relay(from, res)
-      if (from.statusCode >= 400 && from.statusCode <= 599) refused = from.statusCode
-      out.once('finish', () => relay(from, res))
-    })
-    out.on('error', (err) => {
-      if (refused) return send(res, refused, { error: 'refused before it was all read' })
-      onStatus(0)
-      send(res, gone, { error: `${typeof why === 'function' ? why() : why}: ${err.message}` })
-    })
-    res.on('close', () => { if (!res.writableFinished) out.destroy() })
-    if (length === 0) {
-      req.resume()
-      out.end()
-    } else pipeline(req, out, () => {})
   }
 
   identity(slot, res) {
@@ -521,7 +304,7 @@ export class SessionHost {
       if (this.sessions.get(id) === slot) this.sessions.delete(id)
       return this.notStarted(req, res, err)
     }
-    this.proxy(slot, path, req, res, (status) => {
+    this.proxy(slot, path, req, res, { onStatus: (status) => {
       if (status >= 200 && status <= 299) return
       // A process whose session didn't start serves no other: from now on a
       // new create for the session gets another one. It ends once its own
@@ -532,27 +315,12 @@ export class SessionHost {
       if (res.writableEnded || res.destroyed) return end()
       res.once('close', end)
       setTimeout(end, REFUSAL_RELAY_MS).unref()
-    })
+    } })
   }
 
   notStarted(req, res, err) {
     req.resume()
     send(res, 503, { error: `no process could be started: ${err.message}` })
-  }
-
-  proxy(slot, path, req, res, onStatus) {
-    const length = bodyLength(req)
-    if (length < 0) return send(res, 411, { error: 'a body needs its length' })
-    this.pass(req, res, length, httpRequest({
-      socketPath: slot.socket,
-      path,
-      method: req.method,
-      // keep-alive: otherwise the process closes the connection as soon as it
-      // has answered, the request read or not.
-      headers: { ...passHeaders(req.headers), host: 'agentd', authorization: `Bearer ${slot.token}`, 'content-length': String(length), connection: 'keep-alive' },
-      agent: false,
-      // 410: it ended between our look and the request.
-    }), { gone: 410, why: () => (slot.endedFor ? `the session's process is gone (${slot.endedFor})` : "the session's process is gone"), onStatus })
   }
 
   // drain takes no new conversation; the ones here end by themselves once
@@ -580,12 +348,10 @@ export class SessionHost {
   }
 
   async close() {
-    this.draining = true
-    const running = [...this.slots]
-    for (const slot of running) this.kill(slot, 'the host is stopping')
+    const ended = this.endAll('the host is stopping')
     this.server?.closeAllConnections()
     await new Promise((r) => (this.server ? this.server.close(r) : r()))
-    await Promise.all(running.map((slot) => slot.gone))
+    await ended
   }
 }
 

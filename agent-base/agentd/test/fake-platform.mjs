@@ -21,6 +21,7 @@ export class FakePlatform {
     this.serverTools = new Map() // MCP path -> tools, for sessions with multiple servers
     this.requests = [] // { method, url, headers }
     this.refuse = new Set() // sessions whose identity is refused
+    this.workspace = false // whether a machine has an identity without a session: an agent's own computer
     // reply(body) -> string | { tool, args } | { cut: string } (an answer cut off
     // at its length) | { refuse: string } (an HTTP 400) | Promise of any
     this.reply = () => 'Hello.'
@@ -92,6 +93,7 @@ export class FakePlatform {
     let m = url.pathname.match(/^\/agent\/identity\/([^/]+)(?:\/([^/]+))?$/)
     if (m) {
       this.identities.push({ machine: m[1], session: m[2] || '' })
+      if (!m[2] && this.workspace) m[2] = 'workspace'
       if (!m[2] || this.refuse.has(m[2])) return json(403, { error: 'refused' })
       const now = Math.floor(Date.now() / 1000)
       return json(200, { token: `zwai1.${m[2]}`, issued_at: now, expires_at: now + 3600 })
@@ -102,6 +104,7 @@ export class FakePlatform {
     m = url.pathname.match(/^\/v1\/internal\/agent-sessions\/([^/]+)\/(events|transcript)$/)
     if (m && m[1] !== session) return json(403, { error: 'another session' })
     if (m?.[2] === 'events') {
+      if (this.holdEvents?.has(session)) return json(503, { error: 'not now' })
       const list = this.events.get(session) || []
       for (const e of body.events) if (!list.some((x) => x.seq === e.seq)) list.push(e)
       this.events.set(session, list)

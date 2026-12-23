@@ -128,8 +128,8 @@ test('session startup and callbacks use the credential broker', async () => {
   // The pusher lives in its own module (#1631); the daemon hands it the broker,
   // and a pusher that stops for good ends its session (#1664) rather than
   // leaving turns to run where no client can see them.
-  assert.match(src, /new EventPusher\(spec\.callback_url, spec\.session_id, \{ broker, log, onStopped: \(reason\) => endUndeliverable\(s, reason\) \}\)/)
-  const end = src.slice(src.indexOf('\nfunction endUndeliverable('), src.indexOf('\nfunction readMemFreeMB('))
+  assert.match(src, /new EventPusher\(spec\.callback_url, spec\.session_id, \{ broker, log, onStopped: \(reason\) => endUndeliverable\(s, reason\), onEnd: tellFront \}\)/)
+  const end = src.slice(src.indexOf('\nfunction endUndeliverable('), src.indexOf('\nfunction hostedRoute('))
   assert.ok(end.length > 0, 'server.mjs must define endUndeliverable')
   for (const step of [/if \(isDone\(s\) \|\| s\.ending\) return/, /s\.ending = true/, /cancelPendingPermissions\(s,/, /cancelPendingParks\(s,/, /s\.driver\?\.beginEnd\(\)/]) {
     assert.match(end, step, `endUndeliverable must end the session like handleEnd: ${step}`)
@@ -271,12 +271,13 @@ test('desktop (#1680): advertised, routed, and the upgrade path is token-gated',
   const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'desktop'"), 'the desktop cap must be advertised')
   assert.ok(capsLine.includes("'speaker-attribution'"), 'the speaker-attribution cap must be advertised')
-  const up = src.slice(src.indexOf("server.on('upgrade'"), src.indexOf('server.listen(PORT'))
+  const computer = await readFile(join(dirname(SERVER), 'computer.mjs'), 'utf8')
+  const up = computer.slice(computer.indexOf('export async function handleUpgrade('))
   const relay = up.indexOf('relayVNC(')
   assert.ok(relay > 0, 'the upgrade handler relays to the desktop')
   // Every gate must come before the relay: the daemon token, GET only, the
   // exact path, and the zwrm-vnc upgrade protocol — anything else is refused.
-  for (const gate of ['tokenMatches(', "req.method !== 'GET'", "url.pathname !== '/desktop/vnc'", "!== 'zwrm-vnc'"]) {
+  for (const gate of ['!authorized(req)', "req.method !== 'GET'", "url.pathname !== '/desktop/vnc'", "!== 'zwrm-vnc'"]) {
     const at = up.indexOf(gate)
     assert.ok(at > 0 && at < relay, `upgrade gate ${gate} must run before relayVNC`)
   }
@@ -503,6 +504,9 @@ test('a rule saved while a chat is live reaches it like a mode change (#2135)', 
 test('a command aimed at node processes does not match the daemon', async () => {
   const src = await readFile(SERVER, 'utf8')
   assert.match(src, /^process\.title = 'zwrm-agentd'$/m)
+  // The front, which the launcher starts, no less than a session's process.
+  assert.match(await readFile(join(dirname(SERVER), 'front.mjs'), 'utf8'), /^\s*process\.title = 'zwrm-agentd'$/m)
+  assert.match(await readFile(join(dirname(SERVER), 'zwrm-agentd'), 'utf8'), /^exec node \/opt\/zwrm-agentd\/front\.mjs "\$@"$/m)
 })
 
 test('a message held for a new set-up, or spoken, goes without what is said at the start of a conversation (#2785)', async () => {

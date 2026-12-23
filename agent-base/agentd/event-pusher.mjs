@@ -55,14 +55,15 @@ function sizeRefusal(status, text) {
 export class EventPusher {
   // broker: the credential broker (request, deactivate). onStopped(reason)
   // runs once if delivery ends for good, never on a drain or a delivered
-  // session.ended. flushMs/retryMs/maxRetryMs exist for tests; the daemon
-  // takes the defaults.
-  constructor(url, sessionId, { broker, log = () => {}, onStopped = () => {}, flushMs = FLUSH_MS, retryMs = INITIAL_RETRY_MS, maxRetryMs = MAX_RETRY_MS } = {}) {
+  // session.ended. onEnd runs as the session's end is queued.
+  // flushMs/retryMs/maxRetryMs exist for tests; the daemon takes the defaults.
+  constructor(url, sessionId, { broker, log = () => {}, onStopped = () => {}, onEnd = () => {}, flushMs = FLUSH_MS, retryMs = INITIAL_RETRY_MS, maxRetryMs = MAX_RETRY_MS } = {}) {
     this.url = url
     this.sessionId = sessionId
     this.broker = broker
     this.log = log
     this.onStopped = onStopped
+    this.onEnd = onEnd
     this.flushMs = flushMs
     this.initialRetryMs = retryMs
     this.maxRetryMs = maxRetryMs
@@ -136,14 +137,18 @@ export class EventPusher {
       : this.turns.implicitEventTurnId(type)
     // Terminal drivers set s.state directly, so close any open turn here.
     // setState handles ordinary idle and interrupt paths earlier.
-    if ((type === 'session.ended' || type === 'session.error') && this.turns.activeTurnId) {
+    const ends = type === 'session.ended' || type === 'session.error'
+    if (ends && this.turns.activeTurnId) {
       this.completeTurn(type === 'session.error' ? 'error' : 'ended')
       turnId = null
     }
     this.seq++
     // A stopped pusher delivers nothing more: the rest of a session it gave up
     // on (#1664) would only sit in memory.
-    if (this.stopped) return this.seq
+    if (this.stopped) {
+      if (ends) this.onEnd()
+      return this.seq
+    }
     // Durable events are bounded here, once, so every batch they ride in is
     // sendable (#1631). Partials are left alone: they are token deltas, and
     // shedding them is always safe.
@@ -182,6 +187,7 @@ export class EventPusher {
     }
     this.queue.push(ev)
     this.schedule()
+    if (ends) this.onEnd()
     // The tracker reads the payload as the harness produced it, not the
     // bounded copy.
     const changedFiles = this.changedFiles.observe(type, payload)

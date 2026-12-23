@@ -122,8 +122,9 @@ class RenewableIdentity {
 export class CredentialBroker {
   // sessionOnly: there is no identity without a session, and no endpoint a
   // CLI could find (#2474). A process on a session host has only its own
-  // conversation's.
-  constructor({ metadataURL, machineID, platformURL, fetchImpl = fetch, now = Date.now, diagnostic = () => {}, sessionOnly = false }) {
+  // conversation's. workspaceOnly: there are no sessions and no proxy for them,
+  // as in the front of an agent's computer (#2830).
+  constructor({ metadataURL, machineID, platformURL, fetchImpl = fetch, now = Date.now, diagnostic = () => {}, sessionOnly = false, workspaceOnly = false }) {
     this.metadataURL = new URL(metadataURL)
     this.platformURL = new URL(platformURL)
     if (!['http:', 'https:'].includes(this.metadataURL.protocol) || !['http:', 'https:'].includes(this.platformURL.protocol)) throw new Error('identity endpoints must be HTTP(S)')
@@ -132,6 +133,7 @@ export class CredentialBroker {
     this.now = now
     this.diagnostic = diagnostic
     this.sessionOnly = sessionOnly
+    this.workspaceOnly = workspaceOnly
     this.sessionID = ''
     this.workspaceIdentity = new RenewableIdentity(this, '')
     this.sessionIdentity = null
@@ -146,15 +148,15 @@ export class CredentialBroker {
     // A stable endpoint lets the CLI and SSH-started harnesses find the broker.
     // Session proxies use a random port and unguessable per-session route.
     this.server = this.sessionOnly ? null : createServer((req, res) => { void this.handle(req, res, false) })
-    this.proxy = createServer((req, res) => { void this.handle(req, res, true) })
+    this.proxy = this.workspaceOnly ? null : createServer((req, res) => { void this.handle(req, res, true) })
     const listen = (server, port) => new Promise((resolve, reject) => {
       server.once('error', reject)
       server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve() })
     })
     if (this.server) await listen(this.server, port)
-    try { await listen(this.proxy, 0) } catch (err) { await this.close(); throw err }
+    if (this.proxy) try { await listen(this.proxy, 0) } catch (err) { await this.close(); throw err }
     this.url = this.server ? `http://127.0.0.1:${this.server.address().port}` : ''
-    this.proxyURL = `http://127.0.0.1:${this.proxy.address().port}`
+    this.proxyURL = this.proxy && `http://127.0.0.1:${this.proxy.address().port}`
     this.timer = setInterval(() => { void this.tick() }, 15_000)
     this.timer.unref()
     // Binding is independent of metadata readiness. The first consumer waits

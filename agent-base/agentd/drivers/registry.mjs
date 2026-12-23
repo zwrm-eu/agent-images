@@ -14,6 +14,8 @@
 // ZWRM_AGENTD_HARNESSES (comma-separated) keeps a process to some of them: a
 // process on a session host (#2474) runs pi only, and what it doesn't import
 // is memory every conversation would otherwise pay for. Unset is all of them.
+import { unsupportedMode } from '../create-spec.mjs'
+
 const wanted = process.env.ZWRM_AGENTD_HARNESSES?.split(',')
 const load = (name) => (!wanted || wanted.includes(name) ? import(`./${name}.mjs`) : null)
 const [claude, pi, codex, opencode] = await Promise.all(['claude', 'pi', 'codex', 'opencode'].map(load))
@@ -31,6 +33,10 @@ export const DRIVERS = {
 
 export const HARNESSES = new Set(Object.keys(DRIVERS))
 
+// The same policies as plain data, for whoever checks a spec (create-spec.mjs)
+// without having loaded the drivers.
+export const HARNESS_MODES = Object.fromEntries(Object.entries(DRIVERS).map(([h, { modes }]) => [h, modes && [...modes]]))
+
 // The harness capabilities for /healthz caps. claude has none: every daemon
 // build has always hosted it, so state.HarnessDaemonCap returns "" and the
 // control plane never gates on it. Every other harness advertises a cap named
@@ -42,8 +48,5 @@ export const HARNESS_CAPS = Object.keys(DRIVERS).filter((h) => h !== 'claude')
 // (session create, the pre-seed stub). Accepting there and rejecting in the
 // driver turns a clean 400 into an asynchronous session kill.
 export function unsupportedPermissionMode(harness, mode) {
-  const list = [...DRIVERS[harness].modes].map((m) => `'${m}'`).join(' and ')
-  const e = new Error(`the ${harness} harness supports permission modes ${list}, not '${mode}'`)
-  e.status = 400
-  return e
+  return unsupportedMode(harness, HARNESS_MODES[harness], mode)
 }

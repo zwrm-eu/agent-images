@@ -1,4 +1,4 @@
-// Workspace file API helpers (#732, #1666): the pieces of server.mjs's file
+// Workspace file API helpers (#732, #1666): the pieces of computer.mjs's file
 // handlers that tests can reach without booting the daemon.
 
 import { statfs } from 'node:fs/promises'

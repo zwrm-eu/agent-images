@@ -1,16 +1,16 @@
-// zwrm-agentd — in-VM session daemon for interactive coding-agent sessions (#709).
-//
-// Hosts ONE harness session at a time behind a bearer-authenticated HTTP+JSON
-// API on the VM's TAP IP (mesh-reachable by the control plane), and pushes
-// the session's event stream to a control-plane callback URL. Launched at
-// boot by the VM init (as the non-root agent user) when the agent boot config
-// carries a session_daemon spec. See designs/AGENT_SESSIONS.md.
+// A session's process: zwrm-agentd's in-VM half of ONE interactive coding-agent
+// session (#709). It serves the sessions API on a Unix socket to whoever
+// started it, which is the front of an agent's own computer (front.mjs, the
+// daemon the control plane talks to, one of these per session, #2830) or a
+// session host (session-host.mjs, #2474), and pushes the session's event stream
+// to a control-plane callback URL. It takes one session and ends after it.
+// See designs/AGENT_SESSIONS.md.
 //
 // The harness-specific half of a session lives in drivers/ (#1063): the
 // claude driver wraps the Claude Agent SDK, the pi driver embeds the pi
 // coding-agent SDK, and the codex driver speaks JSON-RPC to `codex app-server`
-// (#1088). This file owns everything harness-neutral — HTTP surface, auth,
-// event pusher, permission/park bookkeeping, files/skills APIs, lifecycle.
+// (#1088). This file owns everything harness-neutral of a session — HTTP
+// surface, auth, event pusher, permission/park bookkeeping, lifecycle.
 //
 // Event contract:
 //  - every event gets a session-monotonic seq from a single counter, so
@@ -29,25 +29,23 @@
 
 import { createServer } from 'node:http'
 import { CredentialBroker } from './credential-broker.mjs'
-import { readFileSync, createReadStream, createWriteStream } from 'node:fs'
-import { lstat, readdir, mkdir, realpath, rename, unlink, rm, writeFile, readFile } from 'node:fs/promises'
-import { pipeline } from 'node:stream/promises'
-import { Transform, Readable, finished } from 'node:stream'
-import { resolve as pathResolve, dirname } from 'node:path'
+import { readdirSync, readFileSync } from 'node:fs'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { finished } from 'node:stream'
+import { resolve as pathResolve } from 'node:path'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
-import { DRIVERS, HARNESSES, HARNESS_CAPS, unsupportedPermissionMode } from './drivers/registry.mjs'
+import { DRIVERS, HARNESS_CAPS, HARNESS_MODES, unsupportedPermissionMode } from './drivers/registry.mjs'
 import { handlePlatformTool } from './drivers/opencode-run-tools.mjs'
 import { answeredQuestions } from './drivers/questions.mjs'
 import { NEW_MESSAGE, NEW_MESSAGE_CANCELS, parkCancellations, parkDeadlineError } from './drivers/run-tools.mjs'
-import { TOOL_POLICIES } from './drivers/tool-policy.mjs'
 import { clearTaskLedger, countBackgroundTasks, createTaskLedger } from './drivers/claude-tasks.mjs'
 import { seedState, waitSeedClear, SEED_WAIT_MAX_MS, SEED_FAILED_MESSAGE } from './seedgate.mjs'
 import { EventPusher } from './event-pusher.mjs'
 import { decisionForRequest, permissionDecisionPayload } from './event-payloads.mjs'
 import { RecentIds, cleanAuthor, cleanMessageId, cleanVia, prepareMessage } from './message-context.mjs'
-import { searchWorkspaceFiles } from './file-search.mjs'
+import { badRequest, parseBody, readRaw } from './http-api.mjs'
+import { checkCreate, PERMISSION_MODES } from './create-spec.mjs'
 import {
   filterHeld,
   heldMessage,
@@ -69,8 +67,7 @@ import {
 } from './session-setup.mjs'
 import { END_IDLE_GRACE_MS, END_POLL_MS, END_STOP_GRACE_MS, endOverdue } from './session-end.mjs'
 import { loadImageMCPServers, withImageServers } from './image-mcp.mjs'
-import { desktopStatus, loadDesktop, relayVNC, startDesktop, writeControl } from './desktop.mjs'
-import { byteRange, UploadCounter, uploadBudget, volumeFullError } from './workspace-files.mjs'
+import { computerState } from './computer.mjs'
 import { codexLoginClient } from './drivers/codex-login.mjs'
 import { hostedFetch, IdleRelease, Transcript } from './hosted.mjs'
 import {
@@ -91,11 +88,6 @@ import {
 // it. This renames the process and its command line, so those miss it. A signal
 // sent to its pid still stops it.
 process.title = 'zwrm-agentd'
-
-const DEFAULT_PORT = 9924
-const MAX_BODY_BYTES = 1024 * 1024
-
-const PERMISSION_MODES = new Set(['default', 'acceptEdits', 'plan', 'bypassPermissions'])
 
 // The harnesses this daemon build can host live in drivers/registry.mjs
 // (imported above): one table drives the accepted spec.harness values, the
@@ -167,22 +159,22 @@ if (typeof config.token !== 'string' || config.token === '') {
   console.error(`daemon config ${cfgPath} has no token`)
   process.exit(1)
 }
-const PORT = Number(config.port) || DEFAULT_PORT
 // A process on a session host (#2474): one conversation of an agent without a
-// computer. It serves its API on a Unix socket, reaches the platform through
-// another, keeps the conversation in the control plane and ends by itself.
-// Nothing that works on a computer exists in it.
+// computer. It reaches the platform through a socket of its own, keeps the
+// conversation in the control plane and ends by itself. Nothing that works on a
+// computer exists in it.
 const HOSTED = config.hosted || null
-// A process on a session host is told both and sees no kernel command line.
-const cmdline = HOSTED ? '' : readFileSync('/proc/cmdline', 'utf8')
-const kernelValue = (key) => cmdline.split(/\s+/).find(v => v.startsWith(key + '='))?.slice(key.length + 1)
-const metadataURL = config.metadata_url || kernelValue('metadata_url')
+// On a computer this process ends with the front that started it.
+if (!HOSTED) process.env.ZWRM_AGENTD_PORT = String(config.port)
+const metadataURL = config.metadata_url
 const broker = new CredentialBroker({
   metadataURL,
-  machineID: config.machine_id || kernelValue('machine_id'),
+  machineID: config.machine_id,
   platformURL: config.platform_url,
+  // The workspace's own identity and the port a CLI finds it at are the
+  // front's; on a session host there are none.
+  sessionOnly: true,
   ...(HOSTED ? {
-    sessionOnly: true,
     fetchImpl: hostedFetch({ socketPath: HOSTED.upstream_socket, platformURL: config.platform_url, metadataURL }),
   } : {}),
   diagnostic: (message, recovered) => {
@@ -385,7 +377,7 @@ async function startSession(spec) {
     // immediate subprocess. Both exclude message/command/shell admission so
     // output and turn boundaries cannot interleave ambiguously.
     controlBusy: null,
-    pusher: new EventPusher(spec.callback_url, spec.session_id, { broker, log, onStopped: (reason) => endUndeliverable(s, reason) }),
+    pusher: new EventPusher(spec.callback_url, spec.session_id, { broker, log, onStopped: (reason) => endUndeliverable(s, reason), onEnd: tellFront }),
     lastResult: null,
     ending: false,
     // When the session was asked to end, and the timer that stops a harness
@@ -593,7 +585,11 @@ function endNeverStartedSession(s) {
 // model_not_found. The registry table (not an if-chain) is what keeps a fourth
 // harness from repeating it: a harness cannot be accepted without a construct.
 async function constructDriver(s, spec, helpers) {
-  return await DRIVERS[s.harness].construct(s, spec, helpers)
+  const driver = await DRIVERS[s.harness].construct(s, spec, helpers)
+  // The front takes a tool call to the session whose bearer it carries: it
+  // has to know the bearer before a turn can use it.
+  if (!HOSTED && process.connected && s.platformToolsToken) await new Promise((r) => process.send({ bearer: s.platformToolsToken }, r))
+  return driver
 }
 
 async function deferStartUntilSeeded(s, spec, helpers, queued) {
@@ -667,315 +663,14 @@ function snapshot(s) {
   }
 }
 
-// ---- Workspace file API (#732) -----------------------------------------------------
-//
-// List / read / write files under $HOME so the control plane can inspect a
-// workspace and collect run deliverables. Raw byte streams (not JSON-base64)
-// so large files never buffer in memory; MAX_FILE_BYTES caps writes separately
-// from the 1MB JSON body cap. Paths are relative to $HOME and jailed there:
-// the CP guards traversal too, but this daemon is the last line — resolve the
-// path (and its nearest existing ancestor's realpath, so a symlink inside the
-// workspace can't point the write outside) and require it stays under $HOME.
-
-const MAX_FILE_BYTES = 100 * 1024 * 1024
-const FILES_ROOT = process.env.HOME || '/home/agent'
-
-// resolveJailed maps a caller-supplied relative path into FILES_ROOT, throwing
-// 400 on any escape. Follows the nearest EXISTING ancestor's symlinks (via
-// realpath) so `outputs -> /etc` style links can't relocate the operation.
-async function resolveJailed(rel) {
-  if (typeof rel !== 'string' || rel === '') throw badRequest('path is required')
-  if (rel.includes('\0')) throw badRequest('invalid path')
-  const abs = pathResolve(FILES_ROOT, rel)
-  const root = pathResolve(FILES_ROOT)
-  if (abs !== root && !abs.startsWith(root + '/')) throw badRequest('path escapes the workspace')
-  // Walk up to the nearest existing ancestor and realpath it: a symlinked
-  // directory segment must still land inside the jail.
-  let probe = abs
-  for (;;) {
-    try {
-      const real = await realpath(probe)
-      if (real !== root && !real.startsWith(root + '/')) throw badRequest('path escapes the workspace')
-      break
-    } catch (err) {
-      if (err?.status) throw err
-      if (err?.code !== 'ENOENT') throw err
-      const parent = dirname(probe)
-      if (parent === probe) break
-      probe = parent
-    }
-  }
-  return abs
-}
-
-function fileType(st) {
-  if (st.isSymbolicLink()) return 'symlink'
-  if (st.isDirectory()) return 'dir'
-  if (st.isFile()) return 'file'
-  return 'other'
-}
-
-async function handleFileList(res, abs, rel) {
-  const names = (await readdir(abs)).sort()
-  const entries = []
-  for (const name of names) {
-    try {
-      const st = await lstat(pathResolve(abs, name))
-      entries.push({
-        name,
-        path: rel === '.' ? name : `${rel.replace(/\/+$/, '')}/${name}`,
-        type: fileType(st),
-        size: st.size,
-        modified: st.mtime.toISOString(),
-      })
-    } catch {
-      // dangling symlink or concurrent delete — skip, like sandboxd does
-    }
-  }
-  return send(res, 200, { entries })
-}
-
-async function handleFileSearch(res, rootAbs, rootRel, query, extensions, basenames) {
-  const entries = await searchWorkspaceFiles(rootAbs, rootRel, query, extensions, basenames)
-  return send(res, 200, { entries })
-}
-
-async function handleFileRead(req, res, abs) {
-  const st = await lstat(abs)
-  if (st.isDirectory()) throw badRequest('path is a directory (use list=true)')
-  if (!st.isFile()) throw badRequest('not a regular file')
-  // One byte range at most (#1666): the control plane reads just the head of
-  // each chat attachment, over a connection it can then reuse.
-  const range = byteRange(req.headers.range, st.size)
-  const headers = { 'content-type': 'application/octet-stream', 'accept-ranges': 'bytes' }
-  if (range) headers['content-range'] = `bytes ${range.start}-${range.end}/${st.size}`
-  headers['content-length'] = String(range ? range.end - range.start + 1 : st.size)
-  res.writeHead(range ? 206 : 200, headers)
-  try {
-    await pipeline(createReadStream(abs, range ?? {}), res)
-  } catch {
-    // Headers are already out — a JSON error is impossible. Kill the socket
-    // so the short body vs content-length surfaces as an error client-side.
-    res.destroy()
-  }
-}
-
-async function handleFileWrite(req, res, abs, keepFree) {
-  // A user's upload stops short of filling the volume (#1666, see
-  // MIN_FREE_BYTES), and one that finds it past the reserve is refused
-  // before anything is created on it.
-  if (keepFree) {
-    const budget = await uploadBudget(FILES_ROOT)
-    if (budget < 0) throw volumeFullError(budget)
-  }
-  await mkdir(dirname(abs), { recursive: true })
-  // Write to a sibling temp file and rename into place on success: a failed
-  // or oversized upload can neither leave a truncated file behind nor destroy
-  // the pre-existing content it was replacing. pipeline() wires error events
-  // on every stream (no hang on a disk-full write error) and destroys them
-  // all on failure.
-  const tmp = `${abs}.zwrm-tmp-${randomUUID().slice(0, 8)}`
-  const counter = new UploadCounter({ maxBytes: MAX_FILE_BYTES, keepFree, root: FILES_ROOT })
-  try {
-    await pipeline(req, counter, createWriteStream(tmp, { mode: 0o644, flags: 'wx' }))
-    if (counter.refused) throw counter.refused
-    await rename(tmp, abs)
-  } catch (err) {
-    try { await unlink(tmp) } catch {}
-    throw err
-  }
-  return send(res, 200, { bytes_written: counter.size })
-}
-
-async function handleFileDelete(res, abs, recursive) {
-  // Deleting the workspace home itself is never what a caller means. Guard on
-  // the RESOLVED path, not the raw string: './', 'foo/..', '.' all normalize
-  // to FILES_ROOT and would otherwise slip past a string comparison into
-  // rm(root, {recursive}).
-  if (abs === pathResolve(FILES_ROOT)) throw badRequest('refusing to delete the workspace root')
-  const st = await lstat(abs) // 404s via ENOENT if absent
-  if (st.isDirectory() && !recursive) throw badRequest('path is a directory (use recursive=true)')
-  await rm(abs, { recursive, force: false })
-  return send(res, 200, { deleted: true })
-}
-
-async function handleFiles(req, res, url) {
-  const rel = url.searchParams.get('path') || '.'
-  const abs = await resolveJailed(rel)
-  try {
-    if (req.method === 'GET' && url.searchParams.get('list') === 'true' && url.searchParams.get('search')) {
-      return await handleFileSearch(
-        res, abs, rel, url.searchParams.get('search'),
-        url.searchParams.get('extensions') || '', url.searchParams.get('basenames') || '',
-      )
-    }
-    if (req.method === 'GET' && url.searchParams.get('list') === 'true') return await handleFileList(res, abs, rel)
-    if (req.method === 'GET') return await handleFileRead(req, res, abs)
-    if (req.method === 'PUT') return await handleFileWrite(req, res, abs, url.searchParams.get('keep_free') === 'true')
-    if (req.method === 'DELETE') return await handleFileDelete(res, abs, url.searchParams.get('recursive') === 'true')
-  } catch (err) {
-    if (err?.code === 'ENOENT') return send(res, 404, { error: 'no such file or directory' })
-    if (err?.code === 'EACCES' || err?.code === 'EPERM') return send(res, 403, { error: 'permission denied' })
-    if (err?.code === 'ENOSPC' || err?.code === 'EDQUOT') return send(res, 507, { error: 'the workspace volume is full' })
-    throw err
-  }
-  return send(res, 405, { error: 'method not allowed' })
-}
-
-// ---- Skill fetch (#885) --------------------------------------------------------------
-// POST /v1/skills/fetch {slug, url, subdir, marker}: download an external
-// skill's pinned tarball and extract its subdir into ~/.claude/skills/<slug>/.
-// The download happens in-VM by design (licensing: the content flows
-// upstream → user VM, never through the platform). The control plane decides
-// WHETHER to fetch (managed-marker + pin cache check) — this endpoint only
-// does the mechanics, atomically: extract to a sibling temp dir, stamp the
-// managed marker, then swap into place.
-
-const MAX_SKILL_TARBALL_BYTES = 32 * 1024 * 1024
-const SKILL_SLUG_RE = /^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/
-const execFileP = promisify(execFile)
-
-// Per-slug serialization: session-start seeding can race a dashboard-toggle
-// live sync for the same slug; rename(2) can't replace a non-empty dir, so
-// the loser would 500 spuriously. The chained job also lets the loser
-// cache-hit on the winner's marker instead of re-downloading.
-const skillFetchLocks = new Map()
-
-async function handleSkillFetch(req, res) {
-  const body = await readBody(req)
-  for (const f of ['slug', 'url', 'subdir', 'marker']) {
-    if (typeof body[f] !== 'string' || body[f] === '') throw badRequest(`missing ${f}`)
-  }
-  if (!SKILL_SLUG_RE.test(body.slug)) throw badRequest('invalid slug')
-  let srcURL
-  try {
-    srcURL = new URL(body.url)
-  } catch {
-    throw badRequest('invalid url')
-  }
-  if (srcURL.protocol !== 'https:') throw badRequest('url must be https')
-  const subdir = body.subdir.replace(/^\/+|\/+$/g, '')
-  if (subdir === '' || subdir.split('/').some((p) => p === '' || p === '.' || p === '..')) {
-    throw badRequest('invalid subdir')
-  }
-
-  const prev = skillFetchLocks.get(body.slug) || Promise.resolve()
-  const job = prev.catch(() => {}).then(() => fetchSkillContent(body, subdir))
-  skillFetchLocks.set(body.slug, job)
-  try {
-    return send(res, 200, await job)
-  } finally {
-    if (skillFetchLocks.get(body.slug) === job) skillFetchLocks.delete(body.slug)
-  }
-}
-
-async function fetchSkillContent(body, subdir) {
-  const destAbs = await resolveJailed(`.claude/skills/${body.slug}`)
-  const skillsDir = dirname(destAbs)
-
-  // A daemon/VM death mid-fetch can leak marker-less temp dirs that the
-  // managed-dir reconciliation refuses to touch — and a leaked extract dir
-  // carries a SKILL.md the SDK would discover as a phantom skill. Sweep our
-  // own leftovers before every fetch.
-  try {
-    for (const name of await readdir(skillsDir)) {
-      if (name.startsWith(`${body.slug}.zwrm-fetch-`)) {
-        await rm(pathResolve(skillsDir, name), { recursive: true, force: true }).catch(() => {})
-      }
-    }
-  } catch {
-    // skills dir doesn't exist yet — nothing to sweep
-  }
-
-  // A racing fetch may have completed while we queued: same marker = same
-  // pin, nothing to do.
-  try {
-    const existing = await readFile(pathResolve(destAbs, '.zwrm-managed'), 'utf8')
-    if (existing === body.marker) return { fetched: false, cached: true }
-  } catch {
-    // absent or unreadable — proceed with the fetch
-  }
-
-  const tmpBase = `${destAbs}.zwrm-fetch-${randomUUID().slice(0, 8)}`
-  const tarPath = `${tmpBase}.tgz`
-  const extractDir = `${tmpBase}.d`
-  try {
-    const resp = await fetch(body.url, { redirect: 'follow', signal: AbortSignal.timeout(60_000) })
-    if (!resp.ok || !resp.body) throw badRequest(`upstream fetch failed: HTTP ${resp.status}`)
-    await mkdir(skillsDir, { recursive: true })
-    let size = 0
-    const counter = new Transform({
-      transform(chunk, _enc, cb) {
-        size += chunk.length
-        if (size > MAX_SKILL_TARBALL_BYTES) return cb(badRequest('tarball too large (max 32MB)'))
-        cb(null, chunk)
-      },
-    })
-    await pipeline(Readable.fromWeb(resp.body), counter, createWriteStream(tarPath, { flags: 'wx' }))
-
-    // Extract only the skill's subdir. The tarball root is "<repo>-<sha>/",
-    // so strip that component plus the subdir's own.
-    // --no-wildcards-match-slash: without it '*' crosses '/' and the pattern
-    // also matches DEEPER occurrences (e.g. examples/vendor/<subdir>/...),
-    // polluting the skill dir with mis-stripped foreign files.
-    await mkdir(extractDir, { recursive: true })
-    const strip = 1 + subdir.split('/').length
-    try {
-      await execFileP('tar', ['-xzf', tarPath, '-C', extractDir,
-        `--strip-components=${strip}`, '--wildcards', '--no-wildcards-match-slash',
-        `*/${subdir}/*`], { timeout: 30_000 })
-    } catch (err) {
-      // tar exits 2 with "Not found in archive" when the subdir vanished at
-      // this pin — an actionable 400, not an opaque 500.
-      if (`${err?.stderr || ''}`.includes('Not found in archive')) {
-        throw badRequest('tarball does not contain the skill subdir (upstream path moved?)')
-      }
-      throw err
-    }
-    // Sanity: a skill dir must carry SKILL.md — catches a moved/renamed
-    // upstream path before it replaces a working copy.
-    try {
-      await lstat(pathResolve(extractDir, 'SKILL.md'))
-    } catch {
-      throw badRequest('fetched skill has no SKILL.md (upstream path moved?)')
-    }
-
-    // Marker BEFORE the swap so the dir is born managed.
-    await writeFile(pathResolve(extractDir, '.zwrm-managed'), body.marker)
-    await rm(destAbs, { recursive: true, force: true })
-    await rename(extractDir, destAbs)
-    return { fetched: true, bytes: size }
-  } finally {
-    await rm(tarPath, { force: true }).catch(() => {})
-    await rm(extractDir, { recursive: true, force: true }).catch(() => {})
-  }
-}
-
 // ---- HTTP API ----------------------------------------------------------------------
 
-function badRequest(msg) {
-  const e = new Error(msg)
-  e.status = 400
-  return e
-}
-
 async function readBody(req) {
-  const chunks = []
-  let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > MAX_BODY_BYTES) throw badRequest('body too large')
-    chunks.push(chunk)
-  }
+  const raw = await readRaw(req)
   // The process may have begun to end while the body arrived; nothing is
   // taken that it won't work on.
   if (releasing) throw Object.assign(new Error('this process is ending'), { status: 410 })
-  if (size === 0) return {}
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    throw badRequest('invalid JSON body')
-  }
+  return parseBody(raw)
 }
 
 function send(res, status, obj) {
@@ -991,69 +686,12 @@ function send(res, status, obj) {
 
 async function handleCreate(req, res) {
   const spec = await readBody(req)
-  for (const f of ['session_id', 'callback_url']) {
-    if (typeof spec[f] !== 'string' || spec[f] === '') throw badRequest(`missing ${f}`)
+  checkCreate(spec, { modes: HARNESS_MODES, hosted: Boolean(HOSTED) })
+  // One session and no second, also once it is finished: what a harness leaves
+  // in a process (its environment, above all) is never another session's.
+  if (creating || session) {
+    return send(res, 409, { error: 'a session is already active', active_session: session && !isDone(session) ? session.id : null })
   }
-  // Fail fast on an unusable callback: otherwise the session starts fine and
-  // every event push just dies in the background retry loop.
-  let cbURL
-  try {
-    cbURL = new URL(spec.callback_url)
-  } catch {
-    throw badRequest('invalid callback_url')
-  }
-  if (cbURL.protocol !== 'http:' && cbURL.protocol !== 'https:') {
-    throw badRequest('callback_url must be http(s)')
-  }
-  if (spec.permission_mode && !PERMISSION_MODES.has(spec.permission_mode)) {
-    throw badRequest(`invalid permission_mode ${spec.permission_mode}`)
-  }
-  if (Boolean(HOSTED) !== Boolean(spec.hosted)) {
-    throw badRequest(HOSTED ? 'this process hosts only conversations without a computer' : 'this daemon runs on an agent computer and hosts no other conversations')
-  }
-  if (HOSTED && (spec.harness !== 'pi' || typeof spec.hosted.transcript_url !== 'string' || typeof spec.hosted.pi_models !== 'string')) {
-    throw badRequest('a conversation without a computer needs the pi harness, transcript_url and pi_models')
-  }
-  // Empty stays claude: the control plane genuinely sends nothing for it
-  // (there is no "claude" row in state.harnessFacts, so SessionHarness returns
-  // "" and `omitempty` drops the field). A NON-EMPTY unknown value means the
-  // control plane asked for a harness this build cannot host, and the caller's
-  // HarnessDaemonCap gate should have caught it. Refuse naming the fix —
-  // quietly substituting claude runs the wrong harness on the wrong
-  // credentials, which is exactly how a codex session reached Anthropic with
-  // an OpenAI model id and came back 404 model_not_found (#1160).
-  // Tool policy (#1330): reject an unknown value or a harness whose driver
-  // does not enforce it, at create time — accepting and then running the
-  // session unrestricted would defeat the policy's whole point. Only the pi
-  // driver's gate consults spec.tool_policy today.
-  if (spec.tool_policy && !TOOL_POLICIES.has(spec.tool_policy)) {
-    throw badRequest(`unknown tool_policy '${spec.tool_policy}' (known: ${[...TOOL_POLICIES].join(', ')})`)
-  }
-  if (spec.tool_policy && spec.harness !== 'pi') {
-    throw badRequest(`tool_policy is only enforced on the pi harness, not '${spec.harness || 'claude'}'`)
-  }
-  if (spec.harness && !HARNESSES.has(spec.harness)) {
-    throw badRequest(
-      `this daemon build cannot host the '${spec.harness}' harness ` +
-      `(hosts: ${[...HARNESSES].join(', ')}); the VM needs a current agent-base image`,
-    )
-  }
-  // Per-harness mode policy, at create time for BOTH seed states: without this
-  // an unsupported mode 400s synchronously on a seeded workspace but 201s on a
-  // seeding one and kills the session minutes later when the deferred
-  // construction rejects it — after a workspace/VM was already spent.
-  {
-    const modes = DRIVERS[spec.harness || 'claude'].modes
-    if (modes && spec.permission_mode && !modes.has(spec.permission_mode)) {
-      throw unsupportedPermissionMode(spec.harness, spec.permission_mode)
-    }
-  }
-  if (creating || (session && !isDone(session))) {
-    return send(res, 409, { error: 'a session is already active', active_session: session?.id ?? null })
-  }
-  // Bound the finished session's pusher (final delivery attempt, then stop)
-  // so replaced sessions don't accumulate immortal retry loops.
-  if (session) session.pusher.drain(3000)
   // startSession awaits (the pi SDK's create is async): `creating` closes the
   // window where a concurrent create would also pass the active-session check.
   creating = true
@@ -1519,6 +1157,7 @@ async function forceEnd(s) {
   endNeverStartedSession(s)
   if (stopped) return
   await s.pusher.drain(5000)
+  tellFront()
   process.exit(1)
 }
 
@@ -1763,6 +1402,7 @@ async function abandonDaemon(s, setup) {
     s.pusher.emit('session.error', { message: "failed to restart the session on the chat's new sharing: the old harness did not stop" })
   }
   await s.pusher.drain(5000)
+  tellFront()
   process.exit(1)
 }
 
@@ -1805,6 +1445,7 @@ function endUndeliverable(s, reason) {
   // Recorded even when the session is already ending or done: its
   // session.ended is lost either way, so the CP must still finalize it.
   s.undeliverable = reason
+  tellFront()
   if (isDone(s) || s.ending) return
   log(`session ${s.id}: event delivery stopped (${reason}); ending the session`)
   s.ending = true
@@ -1827,39 +1468,6 @@ function endUndeliverable(s, reason) {
         if (!isDone(s)) s.driver.beginEnd()
       })
   }
-}
-
-// In-guest memory reclaim (#851): drop the page cache and compact so
-// virtio-balloon free page reporting can hand idle memory back to the host
-// (FPR only sees FREE pages; cache pins host RSS until dropped). Runs the
-// fixed root helper via sudo (the agent user has passwordless sudo). VM-wide
-// and session-agnostic — it never touches session state — so it lives beside
-// /healthz, not under /v1/sessions. Reports MemFree before/after: that is
-// the FPR-visible quantity (MemAvailable barely moves on a cache drop).
-function readMemFreeMB() {
-  try {
-    const m = readFileSync('/proc/meminfo', 'utf8').match(/^MemFree:\s+(\d+) kB/m)
-    return m ? Math.round(Number(m[1]) / 1024) : 0
-  } catch {
-    return 0
-  }
-}
-
-async function handleReclaim(res) {
-  const before = readMemFreeMB()
-  await new Promise((resolve, reject) => {
-    execFile('sudo', ['/usr/local/sbin/zwrm-reclaim'], { timeout: 10_000 }, (err, _stdout, stderr) => {
-      if (err) reject(Object.assign(new Error(`reclaim failed: ${stderr || err.message}`), { status: 500 }))
-      else resolve()
-    })
-  })
-  const after = readMemFreeMB()
-  log(`reclaim: MemFree ${before} MB -> ${after} MB`)
-  send(res, 200, {
-    mem_free_mb_before: before,
-    mem_free_mb_after: after,
-    freed_mb: Math.max(0, after - before),
-  })
 }
 
 // hostedRoute: the sessions API only, without its shell. Files, the desktop,
@@ -1983,6 +1591,13 @@ const server = createServer(async (req, res) => {
         caps: ['mcp', 'escalation', 'tool-asks', 'files', 'file-search', 'message-context', 'bulk-attachments', 'park', 'reclaim', 'skillfetch', 'pi-multiprovider', 'pi-gateway', 'opencode-gateway', 'background-tasks', 'tool-policy', 'agent-identity', 'commands', 'shell', 'model-switch', 'compact', 'image-mcp', 'desktop', 'speaker-attribution', 'session-instructions', 'platform-messages', 'task-questions', 'task-waits', 'session-setup', 'spoken-messages', ...HARNESS_CAPS],
         active_session: session && !isDone(session) ? session.id : null,
         state: session?.state ?? null,
+        harness: session?.harness ?? null,
+        // For the front: which conversation this process writes, and what a
+        // spec may ask of each harness it loaded.
+        sdk_session_id: session?.sdkSessionId ?? null,
+        harness_modes: HARNESS_MODES,
+        // How much of its session's the control plane hasn't got yet.
+        queued_events: session?.pusher.queue.length ?? 0,
         // A session ended because its events could no longer reach the
         // control plane (#1664): its session.ended never will, so the CP
         // finalizes the row itself.
@@ -1991,53 +1606,11 @@ const server = createServer(async (req, res) => {
         // a turn's result (background subagents / shells). The idle-suspend
         // sweep and the run reaper defer while this is non-zero.
         background_tasks: session ? countBackgroundTasks(session.backgroundTasks) : 0,
-        // 'clear' | 'seeding' | 'failed' — the harness spawn gate (#1136).
-        // Informational: the CP never blocks on it, but it explains a session
-        // that answers healthz yet sits in 'starting'.
-        home_seed: await seedState(),
-        // Image-declared MCP server slugs (#1676), e.g. ['browser',
-        // 'computer'] on the browser template; [] on agent-base.
-        image_mcp_servers: Object.keys((await loadImageMCPServers(process.env.ZWRM_MCP_DIR || undefined)).servers),
-        desktop: (await loadDesktop(process.env.ZWRM_DESKTOP_MANIFEST || undefined)) !== null,
+        ...await computerState(),
       })
     }
 
-    // Image-declared desktop (#1680): status, start, and who holds input. The
-    // VNC stream itself is the Upgrade handler below. Read per request (one
-    // small file) like the MCP manifests; tests point ZWRM_DESKTOP_MANIFEST
-    // elsewhere.
-    if (url.pathname === '/desktop' || url.pathname.startsWith('/desktop/')) {
-      const desktop = await loadDesktop(process.env.ZWRM_DESKTOP_MANIFEST || undefined, log)
-      if (req.method === 'GET' && url.pathname === '/desktop') {
-        return send(res, 200, await desktopStatus(desktop))
-      }
-      if (!desktop) return send(res, 409, { error: 'this workspace image has no desktop' })
-      if (req.method === 'POST' && url.pathname === '/desktop/start') {
-        try {
-          await startDesktop(desktop, log)
-        } catch (err) {
-          return send(res, 502, { error: err?.message || String(err) })
-        }
-        return send(res, 200, { running: true })
-      }
-      if (req.method === 'PUT' && url.pathname === '/desktop/control') {
-        const body = await readBody(req)
-        const c = await writeControl(desktop, { holder: body?.holder, userId: body?.user_id, renew: body?.renew === true })
-        return send(res, 200, { control: c.holder, ...(c.userId ? { control_user_id: c.userId } : {}) })
-      }
-    }
-
-    if (req.method === 'POST' && url.pathname === '/reclaim') {
-      return await handleReclaim(res)
-    }
-
     const parts = url.pathname.split('/').filter(Boolean)
-    if (parts[0] === 'v1' && parts[1] === 'files' && parts.length === 2) {
-      return await handleFiles(req, res, url)
-    }
-    if (req.method === 'POST' && parts[0] === 'v1' && parts[1] === 'skills' && parts[2] === 'fetch' && parts.length === 3) {
-      return await handleSkillFetch(req, res)
-    }
     if (parts[0] === 'v1' && parts[1] === 'sessions') {
       if (req.method === 'POST' && parts.length === 2) return await handleCreate(req, res)
       const s = session
@@ -2071,48 +1644,14 @@ const server = createServer(async (req, res) => {
   }
 })
 
-// A listen failure (EADDRINUSE from a stale daemon, …) must exit non-zero
-// rather than being swallowed by the uncaughtException log-and-continue
-// handler — a zombie daemon with no socket looks "launched" to the init.
+// A listen failure must exit non-zero rather than being swallowed by the
+// uncaughtException log-and-continue handler.
 server.on('error', (err) => {
-  console.error(`zwrm-agentd failed to listen on :${PORT}: ${err?.message || err}`)
+  console.error(`zwrm-agentd failed to listen: ${err?.message || err}`)
   process.exit(1)
 })
-// The live-view stream (#1680): the control plane asks for
-// `GET /desktop/vnc` with `Upgrade: zwrm-vnc` and the daemon token, and the
-// socket becomes a raw relay to the image's loopback VNC server. Node hands
-// every Upgrade request here instead of to the request handler above, so the
-// token gate is repeated; anything else on this path is refused.
-server.on('upgrade', async (req, socket, head) => {
-  const refuse = (status, text, body) => socket.end(
-    `HTTP/1.1 ${status} ${text}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify(body)}`)
-  socket.on('error', () => socket.destroy())
-  try {
-    const url = new URL(req.url, 'http://localhost')
-    const auth = req.headers.authorization || ''
-    if (!tokenMatches(auth.startsWith('Bearer ') ? auth.slice(7).trim() : '')) {
-      return refuse(401, 'Unauthorized', { error: 'unauthorized' })
-    }
-    if (req.method !== 'GET' || url.pathname !== '/desktop/vnc' ||
-        String(req.headers.upgrade || '').toLowerCase() !== 'zwrm-vnc') {
-      return refuse(404, 'Not Found', { error: 'not found' })
-    }
-    const desktop = await loadDesktop(process.env.ZWRM_DESKTOP_MANIFEST || undefined, log)
-    if (!desktop) return refuse(409, 'Conflict', { error: 'this workspace image has no desktop' })
-    relayVNC(desktop, socket, head, log)
-  } catch (err) {
-    log(`desktop: upgrade failed: ${err?.message || err}`)
-    socket.destroy()
-  }
-})
-
 if (HOSTED) server.listen(HOSTED.socket, () => log(`zwrm-agentd ${VERSION} serving a session host`))
-else server.listen(PORT, '0.0.0.0', () => {
-  // The opencode driver builds the platform-tools URL its file tools call
-  // from this; exported here so the port has exactly one owner.
-  process.env.ZWRM_AGENTD_PORT = String(PORT)
-  log(`zwrm-agentd ${VERSION} listening on :${PORT}`)
-})
+else server.listen(config.socket, () => log(`zwrm-agentd ${VERSION} ready for a session`))
 
 // Log-and-continue: an unexpected throw from SDK internals must not take down
 // the daemon (and with it the HTTP surface) while a session may be salvageable.
@@ -2183,6 +1722,9 @@ async function shutdown(sig) {
   log(`${sig}: shutting down`)
   server.close()
   const s = session
+  // Its session is over (or never began): another may run by now, and nothing
+  // hurries. Otherwise the whole computer stops.
+  const over = !s || isDone(s)
   if (s && !isDone(s)) {
     cancelPendingPermissions(s, 'daemon shutting down')
     cancelPendingParks(s, 'daemon shutting down')
@@ -2195,7 +1737,51 @@ async function shutdown(sig) {
     }
   }
   await s?.pusher.drain(5000)
+  tellFront()
+  if (over) await childrenGone()
   process.exit(0)
+}
+
+// childrenGone waits for the programs this process started itself: a harness
+// told to stop has some seconds before the timer of whoever told it kills it,
+// and that timer is in this process. What a session left running in the
+// background is nobody's child any more, and stays.
+const CHILDREN_MS = 10_000
+async function childrenGone() {
+  const deadline = Date.now() + CHILDREN_MS
+  while (Date.now() < deadline && hasChildren()) await new Promise((r) => setTimeout(r, 100))
+}
+
+function hasChildren() {
+  return readdirSync('/proc').some((pid) => {
+    if (!/^\d+$/.test(pid)) return false
+    try {
+      // pid (name) state parent …, and a name may hold anything.
+      const [state, parent] = readFileSync(`/proc/${pid}/stat`, 'latin1').split(') ').at(-1).split(' ')
+      return Number(parent) === process.pid && state !== 'Z'
+    } catch {
+      return false // gone meanwhile
+    }
+  })
+}
+
+// tellFront leaves with the front what it can't ask any more once this process
+// is gone: how far the session was, so that it can still say so.
+let told = ''
+function tellFront() {
+  if (!process.connected || !session) return
+  const report = { snapshot: snapshot(session), undeliverable: Boolean(session.undeliverable) }
+  const text = JSON.stringify(report)
+  if (text === told) return
+  told = text
+  process.send(report)
+}
+if (!HOSTED && process.send) {
+  setInterval(tellFront, 500).unref()
+  // Without its front nobody can reach this session any more.
+  process.on('disconnect', () => void shutdown('the front is gone'))
+  // Its output goes to the front too, and must not end it first.
+  for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {})
 }
 const onSignal = (sig) => (HOSTED ? release(sig) : shutdown(sig))
 process.on('SIGTERM', () => onSignal('SIGTERM'))
