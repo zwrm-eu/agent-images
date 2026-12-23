@@ -1050,10 +1050,12 @@ export async function createCodexDriver(s, spec, h) {
   // The record keeps the scope each thread was CREATED (or rebuilt) for,
   // and a thread whose scope is another one is REBUILT, never resumed:
   //   - recorded scope known and different from this session's: rebuild;
-  //   - recorded scope unknown (a thread from before this record, or no
-  //     record) and this session "shared": rebuild, because that thread may
-  //     well be a member's private conversation shared since;
-  //   - recorded scope unknown otherwise: resume, as before.
+  //   - recorded scope unknown (a thread from before this record, or one
+  //     whose record is gone: an archive keeps the threads, not the record):
+  //     rebuild too. It may be a member's private conversation shared since,
+  //     or a run's in a chat its person goes on in, or theirs in a run
+  //     (#2860), and only a rebuilt one is known from then on;
+  //   - no scope for this session either (an older control plane): resume.
   // Rebuilding keeps the conversation, which is the point of sharing a chat:
   // a NEW thread starts on this session's instructions and tools, and the old
   // thread's model-visible history, minus every developer message and the
@@ -1085,7 +1087,7 @@ export async function createCodexDriver(s, spec, h) {
       h.log(`codex: connectors changed since thread ${resumeHandle} was created ` +
         `(was "${recorded.tools}", now "${fingerprint}"); starting a fresh thread`)
       resumeHandle = ''
-    } else if (recorded?.scope !== undefined ? recorded.scope !== scope : isSharedScope(scope)) {
+    } else if (recorded?.scope !== scope) {
       h.log(`codex: thread ${resumeHandle} was created for instructions scope ` +
         `"${recorded?.scope ?? 'unknown'}", this session's is "${scope ?? 'unknown'}"; rebuilding it without its old instructions`)
       rebuildFrom = resumeHandle
@@ -1232,8 +1234,8 @@ export async function createCodexDriver(s, spec, h) {
     for (const stale of keys.slice(0, Math.max(0, keys.length - MAX_RECORDS))) delete records[stale]
     await writeFile(fingerprintPath, JSON.stringify(records) + '\n', { mode: 0o600 })
   } catch (err) {
-    // A missing record reads as "unknown": the thread resumes, unless the
-    // next session is a shared one, which rebuilds it (see above).
+    // A missing record reads as "unknown": the next session rebuilds the
+    // thread (see above).
     h.log(`codex: could not record the thread connector set: ${err?.message || err}`)
   }
   s.sdkSessionId = threadId
@@ -1515,12 +1517,6 @@ async function usesCredentialStore(codexHome) {
   } catch {
     return false
   }
-}
-
-// isSharedScope reports an instructions_scope for a shared chat or a run:
-// "shared", with or without what of its owner's own it brings (#1836).
-function isSharedScope(scope) {
-  return scope === 'shared' || (typeof scope === 'string' && scope.startsWith('shared;'))
 }
 
 // threadRecord reads one entry of .zwrm-thread-tools.json: {tools, scope}

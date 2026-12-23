@@ -1268,6 +1268,18 @@ test('a thread resumes when the session has the scope it was created for (#1832)
   await ctx.driver.shutdownStop()
 })
 
+// A run goes on in a chat its person used, and they go on after it (#2860).
+for (const [from, to] of [['member:alice', 'member:alice;run'], ['member:alice;run', 'member:alice'], ['shared', 'shared;run'], ['shared;run', 'shared']]) {
+  test(`a thread of ${from} goes on as ${to} with the session's own instructions`, async () => {
+    const ctx = await build(scopedHarness({ scope: to, record: { [FIXTURE.basic]: { tools: '', scope: from } } }))
+    assert.equal(sentCalls(ctx.tracePath, 'thread/resume').length, 0, 'the old thread must never be resumed')
+    assert.equal(sentCalls(ctx.tracePath, 'thread/start')[0].developerInstructions, 'SHARED PROMPT')
+    assert.deepEqual(sentCalls(ctx.tracePath, 'thread/inject_items')[0].items.map(describe), BASIC_CONVERSATION)
+    assert.deepEqual(threadRecords(ctx.codexHome)['thread-abc'], { tools: '', scope: to })
+    await ctx.driver.shutdownStop()
+  })
+}
+
 test("a member's thread continued in a shared chat is rebuilt without its instructions (#1832)", async () => {
   const ctx = await build(scopedHarness({
     scope: 'shared',
@@ -1337,15 +1349,24 @@ test("a shared chat that brings its owner's memories or skills is a set-up of it
   }
 })
 
-test('a thread from before the scope record still resumes in a private chat (#1832)', async () => {
-  const ctx = await build(scopedHarness({ scope: 'member:alice', record: { [FIXTURE.basic]: '' } }))
-  assert.equal(sentCalls(ctx.tracePath, 'thread/resume').length, 1)
-  assert.equal(sentCalls(ctx.tracePath, 'thread/inject_items').length, 0)
-  // Resuming says nothing about the instructions the thread carries: its
-  // scope stays unknown, and a shared chat would still rebuild it.
-  assert.deepEqual(threadRecords(ctx.codexHome)['thread-abc'], { tools: '' })
-  await ctx.driver.shutdownStop()
-})
+// With no scope on record the thread may carry the instructions of the other side: a
+// thread from before the record, or a workspace put back from its archive, which keeps
+// the threads but not the record (#2860).
+for (const scope of ['member:alice;run', 'member:alice']) {
+  for (const [why, record] of [['one from before scopes', { [FIXTURE.basic]: '' }], ['none at all', undefined]]) {
+    test(`a thread whose scope is unknown (${why}) is rebuilt for ${scope}, and known from then on`, async () => {
+      const ctx = await build(scopedHarness({ scope, record }))
+      try {
+        assert.equal(sentCalls(ctx.tracePath, 'thread/resume').length, 0, 'whose instructions it carries is unknown')
+        assert.equal(sentCalls(ctx.tracePath, 'thread/start')[0].developerInstructions, 'SHARED PROMPT')
+        assert.deepEqual(sentCalls(ctx.tracePath, 'thread/inject_items')[0].items.map(describe), BASIC_CONVERSATION)
+        assert.deepEqual(threadRecords(ctx.codexHome)['thread-abc'], { tools: '', scope })
+      } finally {
+        await ctx.driver.shutdownStop()
+      }
+    })
+  }
+}
 
 test('a control plane that sends no scope resumes as before, unless the thread has a known one (#1832)', async () => {
   const unknown = await build(scopedHarness({ record: { [FIXTURE.basic]: '' } }))
@@ -1465,15 +1486,14 @@ test('the scope record evicts the thread used least recently, not the one record
 })
 
 test("a fresh thread after a failed resume is recorded for this session's scope (#1832)", async () => {
-  // A legacy thread (scope unknown) resumes in a private chat. When it is
-  // gone, the fresh thread is the member's, and must say so: recorded as
-  // unknown, a later shared session would resume it rather than rebuild.
+  // The member's own thread resumes. When it is gone, the fresh thread is the
+  // member's too, and must say so, or it would be rebuilt for nothing.
   const ctx = await build(scopedHarness({
     scenario: 'resume-fails',
     scope: 'member:alice',
     resume: 'thread-gone',
     rollout: null,
-    record: { 'thread-gone': '' },
+    record: { 'thread-gone': { tools: '', scope: 'member:alice' } },
   }))
   try {
     assert.equal(sentCalls(ctx.tracePath, 'thread/resume').length, 1)

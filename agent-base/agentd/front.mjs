@@ -275,7 +275,7 @@ export class Front extends Slots {
       background_tasks: 0,
       process: slot.seen?.process ?? null,
       undeliverable: Boolean(undeliverable),
-      snapshot: { session_id: id, harness: slot.harness, sdk_session_id: null, last_seq: 0, queued_events: 0, last_result: null, active_turn_id: null, setup_pending: false, held_messages: 0, ...snapshot, pending_permissions: [], pending_parks: [], background_tasks: 0 },
+      snapshot: { session_id: id, harness: slot.harness, sdk_session_id: null, last_seq: 0, queued_events: 0, last_result: null, active_turn_id: null, setup_pending: false, held_messages: 0, ...snapshot, pending_permissions: [], pending_parks: [], background_tasks: 0, control: '', pending_contexts: 0 },
     })
     while (this.finished.size > FINISHED_KEPT) this.finished.delete(this.finished.keys().next().value)
   }

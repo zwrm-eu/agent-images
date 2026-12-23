@@ -300,6 +300,29 @@ test('what a session left running on purpose outlives it and its process', async
   }
 })
 
+test('a session says what it holds beside its turns: a shell command, its output for the next prompt (#2860)', async () => {
+  const { c } = await start()
+  platform.reply = () => 'Seen.'
+  await create(c, spec('ho'))
+  const holds = async () => {
+    const { control, pending_contexts, setup_pending, held_messages } = (await c('GET', '/v1/sessions/ho')).body
+    return [control, pending_contexts, setup_pending, held_messages]
+  }
+  assert.deepEqual(await holds(), ['', 0, false, 0])
+  const ran = c('POST', '/v1/sessions/ho/shell', { command: 'sleep 1; echo hi' })
+  let during
+  for (let i = 0; i < 40 && during?.[0] !== 'shell'; i++) {
+    during = await holds()
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.deepEqual(during, ['shell', 0, false, 0])
+  assert.equal((await ran).status, 200)
+  assert.deepEqual(await holds(), ['', 1, false, 0])
+  await say(c, 'ho', 'What did it say?')
+  await platform.idle('ho')
+  assert.deepEqual(await holds(), ['', 0, false, 0])
+})
+
 // ---- several --------------------------------------------------------------------
 
 test('two pi sessions at once: environment, events, permissions, ends apart', async () => {

@@ -660,6 +660,11 @@ function snapshot(s) {
     // A set-up change in flight (#2004), and the input held for it.
     setup_pending: inputHeld(s),
     held_messages: s.held.length,
+    // What else would be lost with the session although no turn runs (#2860):
+    // a shell command or compaction under way, and shell output that waits to
+    // go along with the next prompt.
+    control: s.controlBusy ?? '',
+    pending_contexts: s.pendingContexts.length,
   }
 }
 
