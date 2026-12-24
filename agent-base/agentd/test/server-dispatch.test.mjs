@@ -509,8 +509,8 @@ test('a command aimed at node processes does not match the daemon', async () => 
   assert.match(await readFile(join(dirname(SERVER), 'zwrm-agentd'), 'utf8'), /^exec node \/opt\/zwrm-agentd\/front\.mjs "\$@"$/m)
 })
 
-test('a message held for a new set-up, or spoken, goes without what is said at the start of a conversation (#2785)', async () => {
+test('a message held for a new set-up goes without what is said at the start of a conversation (#2785)', async () => {
   const message = handlerBody(await readFile(SERVER, 'utf8'), 'handleMessage')
-  const start = message.indexOf("const start = source || s.isolatedInput || inputHeld(s) ? '' : body.start")
+  const start = message.indexOf("const start = inputHeld(s) ? '' : body.start")
   assert.ok(start > 0 && start < message.indexOf('prepareMessage('))
 })

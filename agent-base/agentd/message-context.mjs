@@ -138,8 +138,11 @@ export class RecentIds {
 const MAX_START = 8000
 function startBlock(value) {
   const text = typeof value === 'string' ? value.trim().slice(0, MAX_START) : ''
-  if (!text) return ''
-  return `${platformLine('start of the conversation')}\n${escapePlatformLines(escapeSpeakerLines(text))}\n${platformLine('end')}\n\n`
+  return text ? platformBlock('start of the conversation', text) : ''
+}
+
+export function platformBlock(kind, text) {
+  return `${platformLine(kind)}\n${escapePlatformLines(escapeSpeakerLines(text))}\n${platformLine('end')}\n\n`
 }
 
 // aboutBlock is what the platform says about this one message (#2786): that it was
@@ -151,7 +154,7 @@ function aboutBlock(value) {
   const text = typeof value === 'string' ? value.trim() : ''
   if (!text) return ''
   if (text.length > MAX_ABOUT) throw new Error('too much about a message')
-  return `${platformLine('about this message')}\n${escapePlatformLines(escapeSpeakerLines(text))}\n${platformLine('end')}\n\n`
+  return platformBlock('about this message', text)
 }
 
 // cleanVia is where a message was written when that was not in a chat client, ''

@@ -65,7 +65,7 @@ import {
 import { buildRunTools } from './pi-run-tools.mjs'
 import { platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
-import { SpokenText, prepareSpokenTool, spokenAssistant, spokenContext, spokenPrompt, spokenToolsFor, visibleText } from './pi-voice.mjs'
+import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, spokenModel, withNote } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
 import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
@@ -96,8 +96,6 @@ const PREPARE_WAIT_MS = 5000
 // accepts slugs only — the vendor's own id (Qwen/Qwen3-235B-A22B-Instruct-2507)
 // would 404 as an unknown model.
 const DEFAULT_PI_MODEL = 'qwen/qwen3-235b-instruct'
-const SPOKEN_MODEL = 'anthropic/claude-haiku-5-5'
-const AFTER_CALL_MODEL = 'zwrm/auto'
 
 // The permission modes this harness can host. Exported so the server's driver
 // registry (drivers/registry.mjs) can enforce the same set at session create
@@ -261,7 +259,6 @@ export async function createPiDriver(s, spec, h) {
   // A deep research (#2511) was the person's own wish, so its rounds don't ask.
   // Nor does saving into a knowledge base (#2818).
   const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, RESEARCH_TOOL, SAVE_KNOWLEDGE_TOOL, ...(hosted ? HOSTED_READS : [])])
-  const spoken = () => s.isolatedInput?.origin.source === 'voice'
 
   // The gate extension is registered unconditionally and consults `mode` at
   // call time, so a mid-session mode switch applies to the next tool call —
@@ -274,11 +271,6 @@ export async function createPiDriver(s, spec, h) {
         // new pending prompt would wedge the wind-down forever, so deny
         // immediately (no permission.request — nobody is left to answer it).
         if (s.ending) return { block: true, reason: 'session ended' }
-        // Validate live tools before every exemption, including full access.
-        // Valid calls still go through the ordinary chat policy below.
-        const voice = spoken() ? s.isolatedInput.origin : null
-        const liveVerdict = voice && prepareSpokenTool(ev.toolName, ev.input, voice.message_id, spokenTools)
-        if (liveVerdict?.block) return liveVerdict
         // Tool policy (#1330) rules ahead of the permission mode: a blocked
         // tool is refused in EVERY mode, and a confirm verdict (destructive
         // zwrm subcommand) forces the permission prompt below even in
@@ -318,10 +310,6 @@ export async function createPiDriver(s, spec, h) {
           // p.input, which aliases ev.input — deleting before copying would
           // wipe the approved tool's arguments (review finding).
           if (decision.updatedInput && typeof decision.updatedInput === 'object') {
-            if (voice) {
-              const checked = prepareSpokenTool(ev.toolName, decision.updatedInput, voice.message_id, spokenTools)
-              if (checked?.block) return checked
-            }
             const next = { ...decision.updatedInput }
             for (const k of Object.keys(ev.input)) delete ev.input[k]
             Object.assign(ev.input, next)
@@ -343,15 +331,6 @@ export async function createPiDriver(s, spec, h) {
   // model loads the ones it needs with pi's tool_search, which is switched
   // on once the session exists (below). Set once the bridge is built; the
   // extension reads it before each prompt.
-  // Search results include tool descriptions, so restrict the candidates
-  // before pi ranks and activates them. Preserve the chat's active tools.
-  const toolSearchExtension = (pi) => createToolSearchExtension()({
-    ...pi,
-    getAllTools() {
-      const tools = pi.getAllTools()
-      return spoken() ? tools.filter((tool) => spokenTools.has(tool.name)) : tools
-    },
-  })
   const toolLoadingExtension = {
     name: 'zwrm-tool-loading',
     factory: (pi) => {
@@ -364,19 +343,22 @@ export async function createPiDriver(s, spec, h) {
       })
       // tool_search lists no servers, so the prompt names them.
       pi.on('before_agent_start', (event) => {
-        const live = spoken()
         const sections = event.systemPromptOptions?.sections
-        if (sections) {
-          const section = deferredToolsSection(live ? spokenDeferred : bridge.deferred)
-          if (section) sections[DEFERRED_TOOLS_SECTION] = section
-          else delete sections[DEFERRED_TOOLS_SECTION]
-        }
-        if (live) {
-          const spreadsheet = !hosted && resourceLoader.getSkills().skills.some((skill) => skill.name === 'xlsx')
-          return spokenPrompt(event, s.isolatedInput.brief, { spreadsheet, conversation: Boolean(hosted) }, spokenTools)
-        }
+        const section = deferredToolsSection(bridge.deferred)
+        if (sections && section) sections[DEFERRED_TOOLS_SECTION] = section
       })
-      pi.on('context_with_system', (event) => spoken() ? spokenContext(event.messages, spokenTools) : undefined)
+    },
+  }
+
+  // What a spoken message adds is for the request alone (pi hands the handler a
+  // copy of the conversation before each model call): the chat keeps none of it.
+  const spokenExtension = {
+    name: 'zwrm-spoken',
+    factory: (pi) => {
+      pi.on('context', (ev) => {
+        const note = input?.spoken ? SPOKEN_NOTE : input?.readOut ? CALL_NOTE : ''
+        return note ? { messages: withNote(ev.messages, note) } : undefined
+      })
     },
   }
 
@@ -403,7 +385,7 @@ export async function createPiDriver(s, spec, h) {
     // message into the current one unless the provider's compat sets
     // supportsMidConvoSystemMessages, which build/pi_models.go never does.
     ...(spec.append_system_prompt ? { appendSystemPrompt: [spec.append_system_prompt] } : {}),
-    extensionFactories: [gateExtension, toolSearchExtension, toolLoadingExtension, ...(hosted ? [imageLimitExtension] : [])],
+    extensionFactories: [gateExtension, createToolSearchExtension(), toolLoadingExtension, spokenExtension, ...(hosted ? [imageLimitExtension] : [])],
   })
   await resourceLoader.reload()
 
@@ -417,9 +399,6 @@ export async function createPiDriver(s, spec, h) {
   // (resume jail, model resolution, loader) can't leak connected clients.
   const bridge = await buildBridgedTools(spec.mcp_servers, h.log,
     { cwd, harness: 'pi', toolBudgetChars: toolBudgetChars(toolBudgetWindow(resolved.model)) })
-  const spokenTools = spokenToolsFor(bridge.tools, h.connectorServers)
-  const spokenDeferred = bridge.deferred.filter(({ slug }) => h.connectorServers.has(slug))
-  if (spokenDeferred.length) spokenTools.add(TOOL_SEARCH)
   const customTools = [...bridge.tools, ...buildRunTools(s, h, spec)]
 
   let session
@@ -481,12 +460,13 @@ export async function createPiDriver(s, spec, h) {
   // produces no sdk.result), and a prompt rejection from the abort must not
   // fail the session.
   let abortGen = 0
-  let isolatedPrompt = null
   // Which message pi works on (#2786). One run can answer several, as pi takes
   // the next queued one within it, so whatever ends a message names its id: the
   // answer itself (input_end on the assistant message), the result of the run
   // that ended on it, or the interrupt (cancelInputs). inputs are the ones pi
-  // has yet to take up, input is the one it took up last.
+  // has yet to take up, input is the one it took up last. A spoken one (#2884) has
+  // the model its answer is written on; one that came in during a call, readOut, has
+  // its answer marked for the call to read out.
   const inputs = []
   let input = null
   // The end of a run on an error or a cut-off answer, until pi is known not to
@@ -497,43 +477,37 @@ export async function createPiDriver(s, spec, h) {
   const preparing = new Set()
   const waiting = []
   let interrupting = 0
-  let savedModel = null
+  // The chat's own model while a spoken message is answered on another.
+  let ownModel = null
 
-  // The SDK uses this selection for preflight, compaction, retries and every
-  // model call after a tool. session.setModel would also persist a selection
-  // in the chat. Keep the override in memory for just the isolated input.
-  function selectTurnModel() {
-    const live = spoken()
-    const id = live ? SPOKEN_MODEL : AFTER_CALL_MODEL
-    const provider = providerForModel(agentDir, id)
-    const model = provider && modelRuntime.getModel(provider, id)
+  // spokenInputModel is the model a spoken message is answered on. The chat keeps
+  // its own, which session.setModel would change for good.
+  function spokenInputModel() {
+    const provider = providerForModel(agentDir, SPOKEN_MODEL)
+    const model = provider && modelRuntime.getModel(provider, SPOKEN_MODEL)
     if (!model) {
-      throw Object.assign(new Error(`model ${id} is missing from this computer's catalog; restart the workspace VM`), { status: 400 })
+      throw Object.assign(new Error(`model ${SPOKEN_MODEL} is missing from this session's catalog`), { status: 400 })
     }
-    const selected = { ...model }
-    if (spec.gateway_url) selected.baseUrl = spec.gateway_url
-    if (live) {
-      // Map effort on the temporary model, including compaction requests.
-      // Omitting it enables adaptive thinking on Bedrock. Changing the SDK's
-      // thinking level would persist it when the chat resumes.
-      selected.thinkingLevelMap = {
-        off: 'none', minimal: 'none', low: 'none', medium: 'none', high: 'none', xhigh: 'none', max: 'none',
-      }
+    return spokenModel(model, spec.gateway_url)
+  }
+
+  // answerOn has pi go on with the model given, or with the chat's own. pi asks
+  // for it before every model call, a compaction's and a retry's too.
+  function answerOn(model) {
+    if (model) {
+      ownModel ??= session.model
+      session.agent.state.model = model
+    } else if (ownModel) {
+      session.agent.state.model = ownModel
+      ownModel = null
     }
-    savedModel = session.model
-    session.agent.state.model = selected
   }
 
   function idle() {
-    // setState can synchronously replay typed input held during speech.
-    if (savedModel) {
-      session.agent.state.model = savedModel
-      savedModel = null
-    }
+    answerOn(null)
     h.setState(s, 'idle')
   }
 
-  let spokenText = new SpokenText()
   let spokenPart = 0
   let turnEnds = 0
   // Per-cycle bookkeeping, stamped at agent_start.
@@ -558,6 +532,7 @@ export async function createPiDriver(s, spec, h) {
     // has no result of its own for that one.
     if (input && !input.over && input.last) endInput(runEnd([input.last]))
     input = next || null
+    answerOn(input?.model)
   }
 
   function runEnd(messages) {
@@ -606,7 +581,7 @@ export async function createPiDriver(s, spec, h) {
     s.pusher.emit('sdk.result', {
       ...resultPayload({
         subtype: s.lastResult.subtype,
-        resultText: turnError || (spoken() ? visibleText(lastAssistantText(messages)) : lastAssistantText(messages)),
+        resultText: turnError || lastAssistantText(messages),
         costUSD: cost,
         usage,
         numTurns: s.lastResult.num_turns,
@@ -686,14 +661,9 @@ export async function createPiDriver(s, spec, h) {
           break
         case 'message_update': {
           const p = partialPayload(ev.assistantMessageEvent)
-          if (p && spoken()) {
-            p.event.delta.text = spokenText.push(p.event.delta.text)
-            if (!p.event.delta.text) break
-            // Partials may be shed under pressure. A gap tells the speech
-            // adapter to wait for this message's durable text.
-            p.voice_part = ++spokenPart
-            Object.assign(p, s.isolatedInput.origin)
-          }
+          // Read out as it comes. Partials may be shed under pressure: a gap in
+          // voice_part has the call wait for this message's durable text.
+          if (p && input?.spoken) Object.assign(p, { input_id: input.id, voice_part: ++spokenPart })
           if (p) s.pusher.emit('sdk.partial', p, { ephemeral: true })
           break
         }
@@ -702,13 +672,9 @@ export async function createPiDriver(s, spec, h) {
           if (ev.message?.role === 'user') setImmediate(saveProgress)
           if (ev.message?.role === 'assistant') {
             const payload = assistantPayload(ev.message)
-            if (spoken()) {
-              spokenText = new SpokenText()
-              spokenPart = 0
-              Object.assign(payload, s.isolatedInput.origin)
-              spokenAssistant(payload, s.isolatedInput)
-            }
+            spokenPart = 0
             if (input?.id) payload.input_id = input.id
+            if (input?.readOut) payload.read_out = true
             if (input && !input.canceled) {
               input.last = ev.message
               // Complete and calling no tool: pi never goes on with it.
@@ -795,7 +761,7 @@ export async function createPiDriver(s, spec, h) {
   // the one under way (followUp, which it ignores while idle). Until pi has done
   // either, abort() doesn't reach it, so a message canceled meanwhile is stopped
   // as soon as it starts; one queued by then is cleared by interrupt().
-  function doPrompt(next, opts = { streamingBehavior: 'followUp' }) {
+  function doPrompt(next) {
     const myGen = abortGen
     inputs.push(next)
     let prepared
@@ -803,10 +769,14 @@ export async function createPiDriver(s, spec, h) {
     preparing.add(ready)
     const done = () => { preparing.delete(ready); prepared() }
     return session.prompt(next.text, {
-      ...opts,
+      streamingBehavior: 'followUp',
       preflightResult: (status) => {
         done()
         if (status === 'started' && next.canceled) void session.abort()
+        if (status === 'queued') {
+          next.queued = true
+          if (next.canceled) requeue()
+        }
         if (status === 'handled') {
           if (inputs.includes(next)) inputs.splice(inputs.indexOf(next), 1)
           chain(() => { if (!finished && session.isIdle && preparing.size === 0) idle() })
@@ -818,16 +788,29 @@ export async function createPiDriver(s, spec, h) {
     })
   }
 
+  // again is a message as it is given to pi once more.
+  const again = ({ id, text, spoken, model, readOut }) => ({ id, text, spoken, model, readOut })
+
+  // requeue takes what was canceled out of pi's queue, which it only clears whole.
+  function requeue() {
+    session.clearQueue()
+    for (const next of inputs.filter((i) => i.queued)) {
+      inputs.splice(inputs.indexOf(next), 1)
+      void doPrompt(again(next))
+    }
+  }
+
   // cancelInputs gives up every message that hasn't come to its end: the one pi
   // works on and those behind it, and returns their ids. Nothing of them runs
-  // later.
-  function cancelInputs() {
+  // later. With an id only that one, and the others wait for the interrupt.
+  function cancelInputs(only = '') {
     abortGen++
     heldEnd = null
     const open = [...(input && !input.over ? [input] : []), ...inputs.splice(0), ...waiting.splice(0)]
     for (const i of open) i.over = i.canceled = true
     session.clearQueue()
-    return open.map((i) => i.id).filter(Boolean)
+    if (only) waiting.push(...open.filter((i) => i.id !== only).map(again))
+    return open.filter((i) => !only || i.id === only).map((i) => i.id).filter(Boolean)
   }
 
   return {
@@ -865,31 +848,27 @@ export async function createPiDriver(s, spec, h) {
       }
     },
 
-    queueMessage(text, id = '') {
+    queueMessage(text, id = '', { spoken = false, readOut = false } = {}) {
       if (closed || finished) return false
-      if (s.isolatedInput) {
-        if (!session.isIdle || isolatedPrompt || waiting.length > 0) return false
-        selectTurnModel()
-        spokenText = new SpokenText()
-        spokenPart = 0
-        h.setState(s, 'working')
-        // Never use followUp here, or expand /skill and extension commands.
-        isolatedPrompt = doPrompt({ id, text }, { expandPromptTemplates: false }).finally(() => { isolatedPrompt = null })
-        return true
-      }
-      h.setState(s, 'working')
+      const next = { id, text, readOut, ...(spoken ? { spoken, model: spokenInputModel() } : {}) }
+      // One that waits behind a request leaves the session waiting for its answer.
+      if (s.state !== 'blocked' || s.pending.size === 0 && s.parks.size === 0) h.setState(s, 'working')
       // Queued now, it would go with what the interrupt clears.
-      if (interrupting > 0) waiting.push({ id, text })
-      else void doPrompt({ id, text })
+      if (interrupting > 0) waiting.push(next)
+      else void doPrompt(next)
       return true
     },
 
     cancelInputs,
 
-    async interrupt() {
+    // answersInput says whether a message is the one being answered, or about to be. One
+    // that waits behind another isn't.
+    answersInput: (id) => Boolean(id) && (input && !input.over ? input.id === id : inputs[0]?.id === id && !inputs[0].queued),
+
+    // With an id, only that message is given up, and those behind it follow.
+    async interrupt(only = '') {
       interrupting++
-      cancelInputs()
-      const draining = isolatedPrompt
+      cancelInputs(only)
       // The SDK awaits extension handlers unconditionally — a pending gate
       // promise would deadlock abort()'s wait-for-idle. Cancel them first
       // (emits the same permission.decision cancel events as claude's
@@ -904,17 +883,16 @@ export async function createPiDriver(s, spec, h) {
           session.clearQueue()
           await session.abort()
         }
-        if (draining) {
-          await draining
-          await serial
-        }
       } catch (err) {
         h.log(`pi interrupt failed: ${err?.message || err}`)
       }
       await h.syncToDisk()
       if (--interrupting > 0 || finished) return
-      if (waiting.length > 0) for (const next of waiting.splice(0)) void doPrompt(next)
-      else if (session.isIdle && preparing.size === 0) idle()
+      if (waiting.length > 0) {
+        // Their turn may have been closed with the one interrupted.
+        h.setState(s, 'working')
+        for (const next of waiting.splice(0)) void doPrompt(next)
+      } else if (session.isIdle && preparing.size === 0) idle()
     },
 
     async setPermissionMode(newMode) {
