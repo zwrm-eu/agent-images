@@ -583,6 +583,60 @@ test('a conversation nobody has written to ends too', async () => {
   await platform.wait('the process to end', () => !host.sessions.has('silent'))
 })
 
+test('a call keeps the process while it says so, and no longer (#2877)', async () => {
+  const { host, call: c } = await startHost({ idle_seconds: 1 })
+  platform.reply = () => 'Hello.'
+  const base = '/s/calling/v1/sessions'
+  await c('POST', base, voiceSpec('calling', { instructions_scope: 'member:alice' }))
+  for (const seconds of [undefined, '5', -1]) {
+    assert.equal((await c('POST', `${base}/calling/stay`, { seconds })).status, 400)
+  }
+  assert.equal((await c('POST', `${base}/calling/stay`, { seconds: 60 })).status, 200)
+  await c('POST', `${base}/calling/spoken-messages`, { author: { id: 'alice' }, message_id: 'one', text: 'Hello' })
+  await platform.idle('calling')
+  await new Promise((r) => setTimeout(r, 2500))
+  assert.ok(host.sessions.has('calling'), 'the process ended in the middle of a call')
+  assert.equal((await c('POST', `${base}/calling/stay`, { seconds: 0 })).status, 200)
+  await platform.wait('the process to end', () => !host.sessions.has('calling'))
+  assert.equal((await c('POST', `${base}/calling/stay`, { seconds: 60 })).status, 410, 'staying starts nothing')
+})
+
+test('a request for one process is refused by the one in its place (#2877)', async () => {
+  const { host, call: c } = await startHost()
+  const spec = () => voiceSpec('swapped', { instructions_scope: 'member:alice' })
+  const work = { author: { id: 'alice' }, message_id: 'work', text: 'Write the report' }
+  const route = '/s/swapped/v1/sessions/swapped/deferred-messages'
+  assert.equal((await c('POST', '/s/swapped/v1/sessions', spec())).status, 201)
+  const first = (await c('GET', '/s/swapped/healthz')).body.process
+  // It is looked at, ends, and another has the session before the request comes.
+  await c('DELETE', '/s/swapped')
+  assert.equal((await c('POST', route, { ...work, process: first })).status, 410)
+  assert.equal((await c('POST', '/s/swapped/v1/sessions', { ...spec(), hosted: { ...spec().hosted, continued: true, start_seq: 1000 } })).status, 201)
+  const second = (await c('GET', '/s/swapped/healthz')).body.process
+  assert.notEqual(second, first)
+  assert.equal((await c('POST', route, { ...work, process: first })).status, 412)
+  assert.equal(platform.of('swapped', 'message.context').length, 0)
+  assert.equal(host.sessions.size, 1, 'the one there goes on')
+  assert.equal((await c('POST', route, { ...work, process: second })).status, 202)
+  await platform.idle('swapped')
+  assert.equal(platform.of('swapped', 'message.context').length, 1)
+})
+
+test('what is said about a confirmed request goes to the model alone, and never with speech (#2877)', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'Done.'
+  const base = '/s/agreed/v1/sessions'
+  await c('POST', base, voiceSpec('agreed', { instructions_scope: 'member:alice' }))
+  const member = { author: { id: 'alice' }, about: 'Work waits in RED-FOX.' }
+  assert.equal((await c('POST', `${base}/agreed/spoken-messages`, { ...member, message_id: 'said', text: 'Hello' })).status, 202)
+  await platform.idle('agreed')
+  assert.doesNotMatch(texts(platform.completions.at(-1).body).join(), /RED-FOX/)
+  assert.equal((await c('POST', `${base}/agreed/deferred-messages`, { ...member, message_id: 'work', text: 'Write the report' })).status, 202)
+  await platform.idle('agreed', 2)
+  assert.match(texts(platform.completions.at(-1).body).at(-1), /about this message\]\nWork waits in RED-FOX\.\n\[Platform: end\]\n\nWrite the report$/)
+  assert.doesNotMatch(JSON.stringify(platform.events.get('agreed')), /RED-FOX/)
+})
+
 test('a conversation that is no longer here takes no more messages and ends', async () => {
   const { host, call: c } = await startHost()
   platform.reply = () => 'Hello.'

@@ -407,6 +407,8 @@ async function startSession(spec) {
     // When the session last went idle: a swap waiting on background work
     // lets the idle settle first (#2004, #1613).
     idleSince: 0,
+    // Until when (ms) a call keeps the process (handleStay).
+    stayUntil: 0,
     // The conversation, for a session without a computer (#2474).
     transcript: null,
   }
@@ -735,6 +737,10 @@ function reserveMemberTurn(s, source, body, input) {
 
 async function handleMessage(req, res, s, source = '') {
   const body = await readBody(req)
+  // Meant for the process that may have it already, and this one took its place
+  // (#2877): it doesn't know what that one took. 412, since a 410 would have it sent
+  // again.
+  if (body.process && body.process !== PROCESS) return send(res, 412, { error: 'another process runs this session now' })
   // A message the control plane sends itself (#1910) carries a kind and no
   // author, and an id so that one sent again is taken once.
   const platform = body.source === 'platform' ? (typeof body.platform_kind === 'string' && body.platform_kind.trim() ? body.platform_kind.trim() : 'message') : ''
@@ -759,7 +765,7 @@ async function handleMessage(req, res, s, source = '') {
       start,
       // Part of this message, so it goes along wherever the message does, also
       // when that waits.
-      about: source ? '' : body.about,
+      about: source === 'voice' ? '' : body.about,
       attributed,
       speaker: attributed ? author : null,
       turnTime: body.turn_time,
@@ -815,6 +821,18 @@ async function handleMessage(req, res, s, source = '') {
   // run's own plan and stays.
   if (!platform) cancelPendingParks(s, NEW_MESSAGE, NEW_MESSAGE_CANCELS)
   send(res, 202, { queued: true, ...(prepared.started ? { start_placed: true } : {}) })
+}
+
+// A call goes on between what is said in it (#2877): while its control plane says so
+// again and again, the process of a conversation without a computer isn't ended for being
+// idle. Every one of these runs out by itself, so a call nobody hears of any more keeps
+// nothing up. On an agent's own computer it changes nothing.
+const MAX_STAY_SECONDS = 120
+async function handleStay(req, res, s) {
+  const { seconds } = await readBody(req)
+  if (typeof seconds !== 'number' || !(seconds >= 0)) throw badRequest('seconds must be a number')
+  s.stayUntil = Date.now() + Math.min(seconds, MAX_STAY_SECONDS) * 1000
+  send(res, 200, { ok: true })
 }
 
 async function handleCommands(res, s) {
@@ -1626,6 +1644,7 @@ const server = createServer(async (req, res) => {
       if (req.method === 'POST' && action === 'messages' && parts.length === 4) return await handleMessage(req, res, s)
       if (req.method === 'POST' && action === 'spoken-messages' && parts.length === 4) return await handleMessage(req, res, s, 'voice')
       if (req.method === 'POST' && action === 'deferred-messages' && parts.length === 4) return await handleMessage(req, res, s, 'deferred')
+      if (req.method === 'POST' && action === 'stay' && parts.length === 4) return await handleStay(req, res, s)
       if (req.method === 'POST' && action === 'interrupt-spoken' && parts.length === 4) return await handleMemberInterrupt(req, res, s, 'voice')
       if (req.method === 'POST' && action === 'interrupt-message' && parts.length === 4) return await handleMemberInterrupt(req, res, s, 'deferred')
       if (req.method === 'POST' && action === 'command' && parts.length === 4) return await handleCommand(req, res, s)
@@ -1698,6 +1717,7 @@ if (HOSTED) {
       // A process nobody has used is the session host's to keep or end.
       if (!s || creating || activeRequests > 0) return 0
       if (isDone(s)) return s.pusher.queue.length === 0 ? s.idleSince || started : 0
+      if (s.stayUntil > Date.now()) return 0
       if (s.state !== 'idle' || s.controlBusy || inputHeld(s) || s.pusher.queue.length > 0) return 0
       if (s.transcript?.unsaved) {
         void s.transcript.save()

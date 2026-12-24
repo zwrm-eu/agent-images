@@ -90,6 +90,30 @@ test('the spoken prompt describes available tools and restores the ordinary tool
   assert.doesNotMatch(spokenPrompt(event).systemPrompt, /web_search|public facts|handoff|task_status|list_agents/)
 })
 
+test('the spoken prompt says how longer work is done where the call is (#2877)', () => {
+  const event = {
+    systemPromptOptions: { selectedTools: [delegate] },
+    get systemPrompt() { return 'BASE' },
+  }
+  const said = (where) => spokenPrompt(event, null, where).systemPrompt
+  const lines = (where, start) => said(where).split('\n').filter((line) => line.startsWith(start))
+  const rules = 'Make at most one handoff per utterance. Never delegate a pending after-call request. Briefly name the agent and task. Let the app handle any required approval. Send a self-contained text brief with no secrets, attachments or previous workspace. Report only what the tool confirms. Do not retry a refusal or propose after-call work on a turn that attempted delegation.'
+
+  const conversation = { conversation: true }
+  assert.deepEqual(lines(conversation, 'Delegate'), [
+    'Delegate only when the speaker clearly asks for the work to start now, or to involve another agent now. Name yourself as the agent for work you do in a work session of your own. ' + rules])
+  assert.deepEqual(lines(conversation, 'For work'), [
+    'For work that takes longer than an answer in a call, such as writing a document or extensive research, explain in your FIRST reply that you take it on once the call has ended: the confirmed request reaches you in this conversation then, and you hand it on to a work session as you do with any longer work here. Ask for missing details. Only offer what your instructions say your work sessions can do.'])
+  assert.match(said(conversation), /Files can't be opened during the call\./)
+  assert.doesNotMatch(said(conversation), /Excel|workbook|local workspace|regular chat turn/)
+
+  assert.deepEqual(lines({}, 'Delegate'), ['Delegate only when the speaker clearly asks to involve another agent now. ' + rules])
+  const work = 'For work you need to do after the call, such as creating a workbook, running code or extensive research, explain in your FIRST reply why this needs more time and a regular chat turn after voice ends. Ask for missing details. Only offer work the agent can do with its ordinary capabilities. '
+  assert.deepEqual(lines({ spreadsheet: true }, 'For work'), [work + 'This agent has the Excel spreadsheet skill.'])
+  assert.deepEqual(lines({}, 'For work'), [work + 'This agent lacks the Excel spreadsheet skill. Explain that limitation and do not propose an Excel workbook.'])
+  assert.doesNotMatch(said({}), /work session/)
+})
+
 test('a delegation attempt suppresses after-call work for this utterance only', () => {
   const turn = {}
   spokenAssistant({ message: { content: [{ type: 'tool_use', name: delegate }], stop_reason: 'toolUse' } }, turn)

@@ -373,7 +373,7 @@ export async function createPiDriver(s, spec, h) {
         }
         if (live) {
           const spreadsheet = !hosted && resourceLoader.getSkills().skills.some((skill) => skill.name === 'xlsx')
-          return spokenPrompt(event, s.isolatedInput.brief, spreadsheet, spokenTools)
+          return spokenPrompt(event, s.isolatedInput.brief, { spreadsheet, conversation: Boolean(hosted) }, spokenTools)
         }
       })
       pi.on('context_with_system', (event) => spoken() ? spokenContext(event.messages, spokenTools) : undefined)
