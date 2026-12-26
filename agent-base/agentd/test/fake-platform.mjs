@@ -22,7 +22,7 @@ export class FakePlatform {
     this.requests = [] // { method, url, headers }
     this.refuse = new Set() // sessions whose identity is refused
     this.workspace = false // whether a machine has an identity without a session: an agent's own computer
-    // reply(body) -> string | { tool, args } | { cut: string } (an answer cut off
+    // reply(body) -> string | { tool, args, text } (text is written before the call) | { cut: string } (an answer cut off
     // at its length) | { refuse: string } (an HTTP 400) | Promise of any
     this.reply = () => 'Hello.'
     this.wordMs = 0 // between two words of an answer
@@ -148,6 +148,7 @@ export class FakePlatform {
         res.write(chunk({ role: 'assistant', content: answer.cut }))
         res.write(chunk({}, 'length'))
       } else {
+        if (answer.text) res.write(chunk({ role: 'assistant', content: answer.text }))
         res.write(chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `call_${this.completions.length}`, type: 'function', function: { name: answer.tool, arguments: JSON.stringify(answer.args || {}) } }] }))
         res.write(chunk({}, 'tool_calls'))
       }

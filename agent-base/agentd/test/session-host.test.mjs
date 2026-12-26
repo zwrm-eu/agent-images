@@ -336,6 +336,56 @@ test('a message a client sends again under its own id is answered once, each wri
   }
 })
 
+test('a conversation says when the agent begins its answer, and nothing when it stays silent (#2913)', async () => {
+  const { call: c } = await startHost()
+  // What a client sees of an answer: that it begins, its words as they come, and the whole.
+  const seen = (session) => (platform.events.get(session) || []).flatMap((e) => {
+    const p = e.payload
+    if (e.type === 'answer.writing') return [`writes ${p.input_id}${e.ephemeral ? '' : ' for good'}`]
+    if (e.type === 'sdk.partial') return ['partial']
+    if (e.type === 'sdk.assistant') return [`${p.input_end || 'goes on'} ${p.input_id}`]
+    return []
+  }).filter((x, i, all) => x !== 'partial' || all[i - 1] !== 'partial')
+  const scripts = {
+    plain: ['The shop opens at nine.'],
+    short: ['NO'],
+    looks: [{ tool: 'mcp__zwrm__lookup' }, 'At nine.'],
+    'blank-first': [{ tool: 'mcp__zwrm__lookup', text: '\n\n' }, 'At nine.'],
+    notes: [{ tool: 'mcp__zwrm__lookup', text: 'Let me look.' }, 'At nine.'],
+    silent: [{ tool: 'mcp__zwrm__lookup' }, 'NO_REPLY\n'],
+    'note-then-silent': [{ tool: 'mcp__zwrm__lookup', text: 'Let me look.' }, 'NO_REPLY'],
+    'marker-first': ['NO_REPLY is what I would say.'],
+  }
+  platform.reply = (body, session) => scripts[session][body.messages.filter((m) => m.role === 'tool').length]
+  await Promise.all(Object.keys(scripts).map(async (session) => {
+    await c('POST', `/s/${session}/v1/sessions`, platform.spec(session, { hosted: { says_writing: true, no_reply: 'NO_REPLY' } }))
+    await write(c, session, 'm', 'When does it open?')
+    await platform.idle(session)
+  }))
+  const answer = ['writes m', 'partial', 'answered m']
+  assert.deepEqual(seen('plain'), answer)
+  assert.deepEqual(seen('short'), ['partial', 'writes m', 'answered m'], 'it could still have been the marker')
+  assert.deepEqual(seen('looks'), ['goes on m', ...answer])
+  assert.deepEqual(seen('blank-first'), ['partial', 'goes on m', ...answer])
+  assert.deepEqual(seen('notes'), ['writes m', 'partial', 'goes on m', ...answer], 'a note is taken for the answer until its call')
+  assert.deepEqual(seen('silent'), ['goes on m', 'partial', 'answered m'])
+  assert.deepEqual(seen('note-then-silent'), ['writes m', 'partial', 'goes on m', 'partial', 'answered m'], 'only the note is told')
+  assert.deepEqual(seen('marker-first').filter((x) => x !== 'partial'), ['writes m', 'answered m'])
+
+  // Any other chat's people see its work as it goes.
+  scripts.chat = ['NO_REPLY']
+  await c('POST', '/s/chat/v1/sessions', platform.spec('chat'))
+  await write(c, 'chat', 'm', 'When does it open?')
+  await platform.idle('chat')
+  assert.deepEqual(seen('chat'), ['partial', 'answered m'])
+  // Where it can't stay silent the marker is an answer like any other.
+  scripts.own = ['NO_REPLY']
+  await c('POST', '/s/own/v1/sessions', platform.spec('own', { hosted: { says_writing: true } }))
+  await write(c, 'own', '', 'What is the marker?')
+  await platform.idle('own')
+  assert.deepEqual(seen('own'), ['writes undefined', 'partial', 'answered undefined'])
+})
+
 test('only the tools the session was given exist, and calls go out as that session', async () => {
   const { call: c } = await startHost()
   platform.reply = (body) => (body.messages.at(-1).role === 'tool' ? 'Found it.' : { tool: 'mcp__zwrm__lookup', args: { q: 'opening hours' } })

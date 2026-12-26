@@ -509,6 +509,32 @@ export async function createPiDriver(s, spec, h) {
     h.setState(s, 'idle')
   }
 
+  // In a conversation its people are told that the agent writes its answer (#2913), as
+  // soon as it can be known: at the first words of a message that has called no tool. No
+  // model says it as it begins (pi knows a message's phase only at its end, and only from
+  // an API the gateway doesn't speak), and a conversation is told to write nothing beside
+  // its calls. Where the agent may stay silent the words must be more than the beginning
+  // of its marker. writing is what the message under way has of that, null once it is
+  // told or can't be the answer any more.
+  const noReply = spec.hosted?.no_reply || ''
+  let writing = null
+
+  function tellWriting(text) {
+    const said = text.trim()
+    if (writing === null || !said || input?.canceled) return
+    writing = null
+    s.pusher.emit('answer.writing', input?.id ? { input_id: input.id } : {}, { ephemeral: true })
+  }
+
+  function noteWriting(ev) {
+    if (writing === null) return
+    if (ev?.type === 'toolcall_start') writing = null
+    else if (ev?.type === 'text_delta') {
+      writing += ev.delta
+      if (!noReply.startsWith(writing.trim())) tellWriting(writing)
+    }
+  }
+
   let spokenPart = 0
   let turnEnds = 0
   // Per-cycle bookkeeping, stamped at agent_start.
@@ -669,8 +695,10 @@ export async function createPiDriver(s, spec, h) {
           break
         case 'message_start':
           if (ev.message?.role === 'user') takeInput(ev.message)
+          else if (ev.message?.role === 'assistant') writing = spec.hosted?.says_writing ? '' : null
           break
         case 'message_update': {
+          noteWriting(ev.assistantMessageEvent)
           const p = partialPayload(ev.assistantMessageEvent)
           // Read out as it comes. Partials may be shed under pressure: a gap in
           // voice_part has the call wait for this message's durable text.
@@ -693,6 +721,9 @@ export async function createPiDriver(s, spec, h) {
               if (ev.message.stopReason === 'stop' && !ev.message.content?.some((c) => c?.type === 'toolCall')) {
                 input.over = true
                 payload.input_end = 'answered'
+                // One as short as the marker's beginning, or that came in one piece.
+                const text = ev.message.content.filter((c) => c?.type === 'text').map((c) => c.text).join('')
+                if (text.trim() !== noReply) tellWriting(text)
               }
             }
             // An errored call that produced no content at all has nothing
