@@ -105,6 +105,18 @@ export function cleanMessageId(value) {
   return typeof value === 'string' ? value.trim().slice(0, MAX_MESSAGE_ID) : ''
 }
 
+// clientKey is what a session remembers a client's own id of a message by, '' for none:
+// two people may give the same one. No message_id has a space in it.
+export function clientKey(clientId, author) {
+  return clientId ? `client ${author?.id || ''} ${clientId}` : ''
+}
+
+// inputTaken is the payload of input.taken: the agent has taken up the message (#2912).
+// Its message.context says only that the session has it.
+export function inputTaken(id, clientId) {
+  return { input_id: id, ...(clientId ? { client_message_id: clientId } : {}) }
+}
+
 // RecentIds remembers the last ids it was given, oldest forgotten first.
 export class RecentIds {
   constructor(limit = RECENT_MESSAGE_IDS) {

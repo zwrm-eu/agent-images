@@ -260,6 +260,82 @@ test('what a stop cancels is named and never runs, also one pi was about to begi
   never.open()
 })
 
+// What a session says of the messages it has (#2912), in order.
+const heard = (session) => (platform.events.get(session) || []).flatMap((e) => {
+  const p = e.payload
+  if (e.type === 'message.context') return [['has', p.message_id]]
+  if (e.type === 'input.taken') return [['took', p.input_id]]
+  if (e.type === 'sdk.assistant') return [['said', p.input_id]]
+  if (e.type === 'sdk.result') return [['over', p.input_id]]
+  if (e.type === 'turn.completed' && p.canceled_inputs) return [['canceled', p.canceled_inputs.join()]]
+  return []
+})
+
+test('a message is taken up after the answer under way, one stopped before that never (#2912)', async () => {
+  const { call: c } = await startHost()
+  const first = gate()
+  platform.reply = async (body) => {
+    if (lastSaid(body).includes('question A')) await first.opened
+    if (lastSaid(body).includes('question C')) await new Promise(() => {})
+    return 'Yes.'
+  }
+  await c('POST', '/s/taken/v1/sessions', platform.spec('taken'))
+  await write(c, 'taken', 'a', 'question A')
+  await platform.wait('the question', () => heard('taken').length === 2)
+  await write(c, 'taken', 'b', 'question B')
+  await platform.wait('the second one', () => platform.of('taken', 'message.context').length === 2)
+  assert.deepEqual(heard('taken'), [['has', 'a'], ['took', 'a'], ['has', 'b']])
+  first.open()
+  await platform.wait('both answers', () => ended('taken').some(([id, end]) => id === 'b' && end === 'success'))
+  await platform.idle('taken')
+  assert.deepEqual(heard('taken').filter(([what]) => what !== 'over'), [['has', 'a'], ['took', 'a'], ['has', 'b'], ['said', 'a'], ['took', 'b'], ['said', 'b']])
+
+  const before = heard('taken').length
+  await write(c, 'taken', 'c', 'question C')
+  await platform.wait('the third', () => heard('taken').some(([what, id]) => what === 'took' && id === 'c'))
+  await write(c, 'taken', 'd', 'question D')
+  await c('POST', '/s/taken/v1/sessions/taken/interrupt')
+  await platform.wait('the stop', () => heard('taken').some(([what]) => what === 'canceled'))
+  await write(c, 'taken', '', 'No id')
+  await platform.wait('its answer', () => heard('taken').some(([what, id]) => what === 'over' && !id))
+  const rest = heard('taken').slice(before)
+  assert.deepEqual(rest.filter(([what]) => what === 'took'), [['took', 'c']])
+  assert.deepEqual(rest.filter(([what]) => what === 'canceled'), [['canceled', 'c,d']])
+})
+
+test('a message is taken up after the one before it failed (#2912)', async () => {
+  const { call: c } = await startHost()
+  const first = gate()
+  platform.reply = async (body) => {
+    if (lastSaid(body).includes('question B')) return 'Answer B.'
+    await first.opened
+    return { cut: 'The answer to' }
+  }
+  await c('POST', '/s/taken-cut/v1/sessions', platform.spec('taken-cut'))
+  await write(c, 'taken-cut', 'a', 'question A')
+  await platform.wait('the question', () => heard('taken-cut').length === 2)
+  await write(c, 'taken-cut', 'b', 'question B')
+  first.open()
+  await platform.wait('both results', () => heard('taken-cut').some(([what, id]) => what === 'over' && id === 'b'))
+  const all = heard('taken-cut').map((x) => x.join(' '))
+  assert.equal(all.filter((x) => x.startsWith('took')).length, 2)
+  assert.ok(all.indexOf('said a') < all.indexOf('took b') && all.indexOf('took b') < all.indexOf('said b'), all.join(', '))
+})
+
+test('a message a client sends again under its own id is answered once, each writer\'s own (#2912)', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'Yes.'
+  await c('POST', '/s/again/v1/sessions', platform.spec('again'))
+  const send = (id, author) => c('POST', '/s/again/v1/sessions/again/messages', { text: 'Hello', message_id: id, client_message_id: 'mine', author: { id: author } })
+  assert.deepEqual((await send('one', 'alice')).body, { queued: true })
+  assert.deepEqual((await send('two', 'alice')).body, { queued: true, duplicate: true })
+  assert.deepEqual((await send('three', 'bob')).body, { queued: true })
+  await platform.wait('both answers', () => ended('again').some(([id, end]) => id === 'three' && end === 'success'))
+  for (const [type, id] of [['message.context', 'message_id'], ['input.taken', 'input_id']]) {
+    assert.deepEqual(platform.of('again', type).map((e) => [e.payload[id], e.payload.client_message_id]), [['one', 'mine'], ['three', 'mine']])
+  }
+})
+
 test('only the tools the session was given exist, and calls go out as that session', async () => {
   const { call: c } = await startHost()
   platform.reply = (body) => (body.messages.at(-1).role === 'tool' ? 'Found it.' : { tool: 'mcp__zwrm__lookup', args: { q: 'opening hours' } })

@@ -68,6 +68,7 @@ import { evaluateToolPolicy } from './tool-policy.mjs'
 import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, spokenModel, withNote } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
+import { inputTaken } from '../message-context.mjs'
 import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
 
 // pi's tool_search tool (createToolSearchExtension), by the name pi gives it;
@@ -532,7 +533,17 @@ export async function createPiDriver(s, spec, h) {
     // has no result of its own for that one.
     if (input && !input.over && input.last) endInput(runEnd([input.last]))
     input = next || null
+    // Behind the result of the one before, where that is still to come.
+    chain(() => sayTaken(next))
     answerOn(input?.model)
+  }
+
+  // sayTaken tells once that the agent has taken up a message (#2912), before anything it
+  // says about it.
+  function sayTaken(next) {
+    if (!next?.id || next.taken || next.canceled || finished) return
+    next.taken = true
+    s.pusher.emit('input.taken', inputTaken(next.id, next.clientId))
   }
 
   function runEnd(messages) {
@@ -671,6 +682,7 @@ export async function createPiDriver(s, spec, h) {
           // pi adds the message to the conversation after telling about it.
           if (ev.message?.role === 'user') setImmediate(saveProgress)
           if (ev.message?.role === 'assistant') {
+            sayTaken(input)
             const payload = assistantPayload(ev.message)
             spokenPart = 0
             if (input?.id) payload.input_id = input.id
@@ -779,6 +791,7 @@ export async function createPiDriver(s, spec, h) {
         }
         if (status === 'handled') {
           if (inputs.includes(next)) inputs.splice(inputs.indexOf(next), 1)
+          chain(() => sayTaken(next))
           chain(() => { if (!finished && session.isIdle && preparing.size === 0) idle() })
         }
       },
@@ -789,7 +802,7 @@ export async function createPiDriver(s, spec, h) {
   }
 
   // again is a message as it is given to pi once more.
-  const again = ({ id, text, spoken, model, readOut }) => ({ id, text, spoken, model, readOut })
+  const again = ({ id, clientId, text, spoken, model, readOut, taken }) => ({ id, clientId, text, spoken, model, readOut, taken })
 
   // requeue takes what was canceled out of pi's queue, which it only clears whole.
   function requeue() {
@@ -815,6 +828,8 @@ export async function createPiDriver(s, spec, h) {
 
   return {
     harness: 'pi',
+    // input.taken is this driver's to emit: a message waits for the answer under way.
+    saysTaken: true,
 
     start() {
       // Mirrors claude's init ordering: session.started is emitted by the
@@ -848,9 +863,9 @@ export async function createPiDriver(s, spec, h) {
       }
     },
 
-    queueMessage(text, id = '', { spoken = false, readOut = false } = {}) {
+    queueMessage(text, id = '', { spoken = false, readOut = false, clientId = '' } = {}) {
       if (closed || finished) return false
-      const next = { id, text, readOut, ...(spoken ? { spoken, model: spokenInputModel() } : {}) }
+      const next = { id, clientId, text, readOut, ...(spoken ? { spoken, model: spokenInputModel() } : {}) }
       // One that waits behind a request leaves the session waiting for its answer.
       if (s.state !== 'blocked' || s.pending.size === 0 && s.parks.size === 0) h.setState(s, 'working')
       // Queued now, it would go with what the interrupt clears.

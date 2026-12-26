@@ -43,7 +43,7 @@ import { clearTaskLedger, countBackgroundTasks, createTaskLedger } from './drive
 import { seedState, waitSeedClear, SEED_WAIT_MAX_MS, SEED_FAILED_MESSAGE } from './seedgate.mjs'
 import { EventPusher } from './event-pusher.mjs'
 import { decisionForRequest, permissionDecisionPayload } from './event-payloads.mjs'
-import { RecentIds, cleanAuthor, cleanMessageId, cleanVia, prepareMessage } from './message-context.mjs'
+import { RecentIds, cleanAuthor, cleanMessageId, cleanVia, clientKey, inputTaken, prepareMessage } from './message-context.mjs'
 import { badRequest, parseBody, readRaw } from './http-api.mjs'
 import { checkCreate, PERMISSION_MODES } from './create-spec.mjs'
 import {
@@ -361,6 +361,8 @@ async function startSession(spec) {
     // The control plane's message ids lately taken (#1910): one sent again
     // after an unclear answer is dropped.
     messageIds: new RecentIds(),
+    // The same for the ids clients give their messages (clientKey, #2912).
+    clientIds: new RecentIds(),
     // 'command' spans a synchronous slash-command turn; 'shell' spans the
     // immediate subprocess. Both exclude message/command/shell admission so
     // output and turn boundaries cannot interleave ambiguously.
@@ -522,9 +524,9 @@ function pendingSeedDriver(s, spec, queued) {
   return {
     harness: s.harness,
     start() {},
-    queueMessage(text, id) {
+    queueMessage(text, id, { clientId } = {}) {
       if (s.ending) return false
-      queued.push({ text, id })
+      queued.push({ text, id, clientId })
       return true
     },
     async interrupt() {}, // nothing is running yet
@@ -616,8 +618,8 @@ async function deferStartUntilSeeded(s, spec, helpers, queued) {
   }
   setState(s, 'idle')
   s.driver.start()
-  for (const { text, id } of queued.splice(0)) {
-    s.driver.queueMessage(text, id)
+  for (const { text, id, clientId } of queued.splice(0)) {
+    s.driver.queueMessage(text, id, { clientId })
     emitUserMessage(s, s.deferredMessages.shift() || { text, attachments: [] })
   }
 }
@@ -720,6 +722,11 @@ async function handleMessage(req, res, s) {
   // message for every viewer, and led into the prompt only when the control
   // plane asks (attribute_author), so a private chat's transcript stays plain.
   const author = platform ? null : cleanAuthor(body.author)
+  // The id its writer's client gave it (#2912): one sent again there comes under another
+  // message_id, and is taken once all the same.
+  const clientId = platform || !messageId ? '' : cleanMessageId(body.client_message_id)
+  const sentAs = clientKey(clientId, author)
+  if (s.clientIds.has(sentAs)) return send(res, 202, { queued: true, duplicate: true })
   // What the platform says at the start of a conversation (#2785) goes to the
   // harness as it is set up now. A message held for a new set-up (#2004) goes
   // without. The answer says where it was placed (start_placed); otherwise the
@@ -752,8 +759,9 @@ async function handleMessage(req, res, s) {
     ...(spoken ? { source: 'voice' } : {}),
     ...(via ? { via } : {}),
     ...(messageId ? { message_id: messageId } : {}),
+    ...(clientId ? { client_message_id: clientId } : {}),
   }
-  const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId, spoken, readOut }
+  const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId, sentAs, spoken, readOut }
   // A chat taken back is its member's alone (#2004): a message the control
   // plane authorized just before goes nowhere, pending set-up or not.
   if (!keepsInput(s.authorFilter, input)) return send(res, 409, { error: UNDELIVERED_MESSAGE, state: s.state })
@@ -765,11 +773,12 @@ async function handleMessage(req, res, s) {
   const prompt = pendingCount > 0
     ? `${prepared.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
     : prepared.prompt
-  if (isDone(s) || !s.driver.queueMessage(prompt, messageId, { spoken, readOut })) {
+  if (isDone(s) || !s.driver.queueMessage(prompt, messageId, { spoken, readOut, clientId })) {
     return send(res, 409, { error: 'session is not accepting messages', state: s.state })
   }
   if (pendingCount > 0) s.pendingContexts.splice(0, pendingCount)
   s.messageIds.add(messageId)
+  s.clientIds.add(sentAs)
   if (s.state === 'starting') s.deferredMessages.push(visibleMessage)
   else emitUserMessage(s, visibleMessage)
   // A member spoke while the turn waits for a task (#1911): the wait ends
@@ -890,6 +899,9 @@ function emitUserMessage(s, message) {
   // Keep the existing event name for rolling-deploy compatibility: older
   // dashboards ignore the new text field while continuing to render files.
   s.pusher.emit('message.context', message)
+  // pi takes one up after the answer under way, and says itself when it does. The others
+  // are handed it here.
+  if (message.message_id && !s.driver.saysTaken) s.pusher.emit('input.taken', inputTaken(message.message_id, message.client_message_id))
 }
 
 // handleInterruptSpoken stops the answer to a spoken message as the person speaks again
@@ -1200,6 +1212,7 @@ function holdMessage(res, s, item) {
   if (isDone(s) || s.ending) return send(res, 409, { error: 'session is not accepting messages', state: s.state })
   s.held.push(item)
   s.messageIds.add(item.messageId)
+  s.clientIds.add(item.sentAs)
   // As for a message taken at once: a member speaking ends a task wait, so
   // the turn can finish and the swap can run.
   if (!item.platform) cancelPendingParks(s, NEW_MESSAGE, NEW_MESSAGE_CANCELS)
@@ -1224,7 +1237,10 @@ function dropHeld(s, reason) {
 // A dropped message was never delivered: one the control plane sends again
 // must not be answered as a duplicate.
 function forgetHeld(s, items) {
-  for (const item of items) s.messageIds.delete(item.messageId)
+  for (const item of items) {
+    s.messageIds.delete(item.messageId)
+    s.clientIds.delete(item.sentAs)
+  }
 }
 
 // A command, the shell, a model switch or a compaction can't run on a harness
@@ -1394,7 +1410,7 @@ function replayHeld(s) {
     const prompt = pendingCount > 0
       ? `${item.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
       : item.prompt
-    if (!s.driver.queueMessage(prompt, item.messageId, { spoken: item.spoken, readOut: item.readOut })) {
+    if (!s.driver.queueMessage(prompt, item.messageId, { spoken: item.spoken, readOut: item.readOut, clientId: item.visible.client_message_id })) {
       log(`session ${s.id}: the restarted harness refused held input; dropping ${items.length - i} message(s)`)
       forgetHeld(s, items.slice(i))
       return
