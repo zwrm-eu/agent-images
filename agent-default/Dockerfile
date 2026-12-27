@@ -23,8 +23,8 @@ RUN add-apt-repository -y ppa:deadsnakes/ppa \
 # -- PostgreSQL Python driver (#1259) -----------------------------------------
 RUN python3 -m pip install --no-cache-dir "psycopg[binary]"
 
-# -- Go 1.25 -------------------------------------------------------------------
-ENV GOLANG_VERSION=1.25.12
+# -- Go 1.27 -------------------------------------------------------------------
+ENV GOLANG_VERSION=1.27.5
 RUN curl -fsSL "https://go.dev/dl/go${GOLANG_VERSION}.linux-amd64.tar.gz" \
     | tar -C /usr/local -xz
 ENV PATH="/usr/local/go/bin:${PATH}"
