@@ -92,6 +92,8 @@ export function parseManifest(slug, text) {
 
 // withImageServers merges image-declared servers into an (already
 // broker-activated) session spec. Rules:
+//  - each gets ZWRM_SESSION_ID, since several sessions share one computer
+//    (the browser's socket for logins, browser-login.mjs);
 //  - a server the control plane sent wins on a slug collision: the CP's set
 //    is the agent's configured connectors, the image's is a default;
 //  - `escalate: true` adds the slug to spec.escalate_servers, so on
@@ -110,7 +112,7 @@ export function withImageServers(spec, image, log = () => {}) {
       log(`image mcp: '${slug}' is shadowed by a connector of the same name`)
       continue
     }
-    servers[slug] = cfg
+    servers[slug] = spec.session_id ? { ...cfg, env: { ...cfg.env, ZWRM_SESSION_ID: spec.session_id } } : cfg
     added.push(slug)
   }
   const escalate = image.escalate.filter((slug) => added.includes(slug))

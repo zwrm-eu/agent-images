@@ -10,6 +10,7 @@ import { dirname, resolve as pathResolve } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
+import { browserLogin, loadBrowserLogin } from './browser-login.mjs'
 import { desktopStatus, loadDesktop, relayVNC, startDesktop, writeControl } from './desktop.mjs'
 import { searchWorkspaceFiles } from './file-search.mjs'
 import { badRequest, readBody } from './http-api.mjs'
@@ -29,6 +30,8 @@ export async function computerState() {
     // 'computer'] on the browser template; [] on agent-base.
     image_mcp_servers: Object.keys((await loadImageMCPServers(process.env.ZWRM_MCP_DIR || undefined)).servers),
     desktop: (await loadDesktop(process.env.ZWRM_DESKTOP_MANIFEST || undefined)) !== null,
+    // The image's browser takes logins (POST /browser-login).
+    browser_login: (await loadBrowserLogin(process.env.ZWRM_BROWSER_LOGIN_MANIFEST || undefined)) !== null,
   }
 }
 
@@ -378,6 +381,12 @@ export async function handleComputer(req, res, url) {
       const c = await writeControl(desktop, { holder: body?.holder, userId: body?.user_id, renew: body?.renew === true })
       return send(res, 200, { control: c.holder, ...(c.userId ? { control_user_id: c.userId } : {}) })
     }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/browser-login') {
+    const sockets = await loadBrowserLogin(process.env.ZWRM_BROWSER_LOGIN_MANIFEST || undefined, log)
+    if (!sockets) return send(res, 409, { error: 'this workspace image has no browser to sign in on' })
+    return send(res, 200, await browserLogin(sockets, await readBody(req)))
   }
 
   if (req.method === 'POST' && url.pathname === '/reclaim') {
