@@ -144,7 +144,7 @@ export class FakePlatform {
           if (this.wordMs) await new Promise((r) => setTimeout(r, this.wordMs))
         }
         res.write(chunk({}, 'stop'))
-      } else if (answer.cut) {
+      } else if (answer.cut !== undefined) {
         res.write(chunk({ role: 'assistant', content: answer.cut }))
         res.write(chunk({}, 'length'))
       } else {

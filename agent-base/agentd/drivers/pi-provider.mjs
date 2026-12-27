@@ -136,12 +136,11 @@ function compactAt(m) {
 }
 
 // toolBudgetWindow is the window a session's tool budget is a share of: the
-// model's, or the size its chats compact at where a price step sets that. Tools
-// can't be compacted, so a budget for the whole window would leave such a chat
-// little room and compact it every few steps.
+// size its chats compact at, or the model's window where that is smaller. Tools
+// can't be compacted, so a budget for more would leave a chat little room and
+// compact it every few steps.
 export function toolBudgetWindow(model) {
-  const at = model ? compactAt(model) : COMPACT_AT_TOKENS
-  return at < COMPACT_AT_TOKENS ? at : model?.contextWindow
+  return model?.contextWindow ? Math.min(compactAt(model), model.contextWindow) : undefined
 }
 
 // compactionReserves returns, for every catalog model whose window is

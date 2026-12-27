@@ -160,11 +160,12 @@ export const TOOL_CALL_META = 'eu.zwrm/tool_call_id'
 // (#2026). pi resends every declared tool with each request, so one large
 // connector made every step expensive: an agent with Microsoft 365's 323
 // tools (~1.7M characters) sent ~218k tokens per call before it had said
-// anything. Like Claude Code's tool search, the budget is a tenth of the
-// model's context window (at ~4 characters a token), between 40k and 160k
-// characters. Connectors are declared smallest first while they fit; the
-// rest are deferred, and the model loads the tools it needs from them with
-// tool_search.
+// anything. Like Claude Code's tool search, the budget is a tenth of what a
+// chat may hold (toolBudgetWindow, at ~4 characters a token; Claude reads some
+// 2.4 characters of such JSON as one), at least 40k characters. Connectors are
+// declared smallest first while they fit; the rest are deferred, and the model
+// loads the tools it needs from them with tool_search, within a second budget
+// of that size (ToolRoom).
 export const TOOL_BUDGET_MIN_CHARS = 40_000
 export const TOOL_BUDGET_MAX_CHARS = 160_000
 
@@ -218,7 +219,7 @@ export function deferredToolsSection(servers) {
     'Load the ones you need with `tool_search` before calling them: describe the action ' +
     '(for example "upload a file to OneDrive"), or give a tool\'s exact name with limit 1. ' +
     'A tool that has not been loaded yet answers "not found"; that does not mean it is missing. ' +
-    'Loaded tools stay available for the rest of this chat.'
+    'Only so many fit at once: tools you have not used for a while are unloaded, so search again when one is gone.'
   const sorted = [...servers].sort((a, b) => a.slug.localeCompare(b.slug))
   const lines = []
   let size = intro.length
@@ -380,24 +381,4 @@ export async function connectServers(servers, log, opts = {}) {
       return Promise.race([Promise.all(closing), late]).finally(() => clearTimeout(timer))
     },
   }
-}
-
-// searchLoadedToolNames returns the tools tool_search loaded in a pi
-// session's branch (its results' details.loaded), which compaction keeps.
-// pi records the declared tools in the transcript but restores them only
-// when navigating the session tree, not when a session is opened from its
-// file, so the driver brings back what a resumed session had loaded. Only
-// what tool_search loaded: a chat from before a server was deferred
-// declared all of its tools, and must not get them back. Exported for
-// tests.
-export function searchLoadedToolNames(entries, toolSearchName = 'tool_search') {
-  const names = new Set()
-  for (const e of entries ?? []) {
-    const m = e?.type === 'message' ? e.message : undefined
-    if (m?.role !== 'toolResult' || m.toolName !== toolSearchName || m.isError) continue
-    for (const name of Array.isArray(m.details?.loaded) ? m.details.loaded : []) {
-      if (typeof name === 'string') names.add(name)
-    }
-  }
-  return [...names]
 }

@@ -59,9 +59,9 @@ import {
   buildBridgedTools,
   DEFERRED_TOOLS_SECTION,
   deferredToolsSection,
-  searchLoadedToolNames,
   toolBudgetChars,
 } from './mcp-bridge.mjs'
+import { ToolRoom } from './tool-room.mjs'
 import { buildRunTools } from './pi-run-tools.mjs'
 import { MEMORY_READS, platformToolNames } from './run-tools.mjs'
 import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, spokenModel, withNote } from './pi-voice.mjs'
@@ -74,8 +74,7 @@ import { TRANSCRIPT_HANDLE } from '../hosted.mjs'
 // pi does not export the constant.
 const TOOL_SEARCH = 'tool_search'
 // How many tools one tool_search may load (#2026): pi loads every match up
-// to its limit, 8 unless the model asks for more, and nothing unloads them,
-// so the declared tools would only grow.
+// to its limit, 8 unless the model asks for more.
 const TOOL_SEARCH_DEFAULT_LIMIT = 5
 const TOOL_SEARCH_MAX_LIMIT = 8
 
@@ -316,8 +315,9 @@ export async function createPiDriver(s, spec, h) {
   // Deferred connector tools (#2026): the bridge leaves the tools of servers
   // past its budget out of every request (exposure "deferred"), and the
   // model loads the ones it needs with pi's tool_search, which is switched
-  // on once the session exists (below). Set once the bridge is built; the
+  // on once the session exists (below), within toolRoom. Set once the bridge is built; the
   // extension reads it before each prompt.
+  const toolRoom = new ToolRoom()
   const toolLoadingExtension = {
     name: 'zwrm-tool-loading',
     factory: (pi) => {
@@ -372,7 +372,7 @@ export async function createPiDriver(s, spec, h) {
     // message into the current one unless the provider's compat sets
     // supportsMidConvoSystemMessages, which build/pi_models.go never does.
     ...(spec.append_system_prompt ? { appendSystemPrompt: [spec.append_system_prompt] } : {}),
-    extensionFactories: [gateExtension, createToolSearchExtension(), toolLoadingExtension, spokenExtension, ...(hosted ? [imageLimitExtension] : [])],
+    extensionFactories: [gateExtension, toolRoom.extension(createToolSearchExtension), toolLoadingExtension, spokenExtension, ...(hosted ? [imageLimitExtension] : [])],
   })
   await resourceLoader.reload()
 
@@ -384,8 +384,9 @@ export async function createPiDriver(s, spec, h) {
   // spec.task_waits (#1911), on runs and chats alike.
   // Built LAST among the fallible construction steps so an earlier throw
   // (resume jail, model resolution, loader) can't leak connected clients.
-  const bridge = await buildBridgedTools(spec.mcp_servers, h.log,
-    { cwd, harness: 'pi', toolBudgetChars: toolBudgetChars(toolBudgetWindow(resolved.model)) })
+  const toolBudget = toolBudgetChars(toolBudgetWindow(resolved.model))
+  const bridge = await buildBridgedTools(spec.mcp_servers, h.log, { cwd, harness: 'pi', toolBudgetChars: toolBudget })
+  toolRoom.hold(bridge.tools.filter((t) => t.exposure === 'deferred'), toolBudget)
   const customTools = [...bridge.tools, ...buildRunTools(s, h, spec)]
 
   let session
@@ -410,13 +411,11 @@ export async function createPiDriver(s, spec, h) {
     // this driver does not call. A resumed session also gets back the
     // deferred tools its tool_search calls had loaded.
     if (bridge.deferred.length > 0) {
-      const deferredNames = new Set(bridge.tools.filter((t) => t.exposure === 'deferred').map((t) => t.name))
-      const loaded = searchLoadedToolNames(session.sessionManager.getBranch(), TOOL_SEARCH)
-        .filter((name) => deferredNames.has(name))
+      toolRoom.reset(session.sessionManager.getBranch())
       const active = session.getActiveToolNames()
       // An allowlist (hostedToolOptions) makes everything on it active, the
       // deferred tools too.
-      const next = [...new Set([...active.filter((name) => !deferredNames.has(name)), TOOL_SEARCH, ...loaded])]
+      const next = toolRoom.active(active)
       if (next.length !== active.length || next.some((name) => !active.includes(name))) session.setActiveToolsByName(next)
     }
   } catch (err) {
@@ -712,13 +711,13 @@ export async function createPiDriver(s, spec, h) {
                 if (text.trim() !== noReply) tellWriting(text)
               }
             }
-            // An errored call that produced no content at all has nothing
+            // A call that failed or was cut off before any content has nothing
             // the timeline can render — it used to surface as a raw-JSON
             // fallback card (#1363). Drop it: the failure reaches the user
             // through the error result emitResult builds from the same
             // message. Partial content (text streamed before the failure)
             // still ships, carrying error_message.
-            if (payload.message.content.length > 0 || ev.message.stopReason !== 'error') {
+            if (payload.message.content.length > 0 || !['error', 'length'].includes(ev.message.stopReason)) {
               s.pusher.emit('sdk.assistant', payload)
             }
           }

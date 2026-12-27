@@ -171,6 +171,14 @@ export function turnErrorMessage(messages) {
   for (let i = (messages || []).length - 1; i >= 0; i--) {
     const m = messages[i]
     if (m?.role !== 'assistant') continue
+    // Cut off with nothing written: it thought up to its limit, or the chat left
+    // no room for an answer, also after pi compacted and tried again.
+    const content = m.content || []
+    if (m.stopReason === 'length' && !content.some((c) => c?.type === 'toolCall' || (c?.type === 'text' && c.text))) {
+      return content.some((c) => c?.type === 'thinking')
+        ? 'The model thought until its limit and wrote no answer. Send your message again, or ask for less at once.'
+        : 'This chat has become too long for an answer. Compact it or start a new one, then send your message again.'
+    }
     if (m.stopReason !== 'error') return null
     return m.errorMessage || 'the model call failed with no error text'
   }

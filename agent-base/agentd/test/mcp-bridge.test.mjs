@@ -231,7 +231,6 @@ test('stdio servers (#1676): spawned with manifest env + session cwd, images sur
 import {
   deferredServers,
   deferredToolsSection,
-  searchLoadedToolNames,
   TOOL_BUDGET_MAX_CHARS,
   TOOL_BUDGET_MIN_CHARS,
   toolBudgetChars,
@@ -291,21 +290,6 @@ test('deferredToolsSection names the deferred servers and the tools of small one
   })))
   assert.ok(many.length <= 4096, `section is ${many.length} chars`)
   assert.match(many.split('\n').at(-1), /^- … \d+ more; find their tools with tool_search$/)
-})
-
-test('searchLoadedToolNames brings back only what tool_search loaded', () => {
-  const result = (toolName, details, isError = false) => ({ type: 'message', message: { role: 'toolResult', toolName, details, isError } })
-  const entries = [
-    // A chat from before deferral declared every tool directly: not counted.
-    { type: 'message', message: { role: 'system', toolsAdded: [{ name: 'mcp__ms__all_of_them' }] } },
-    result('tool_search', { loaded: ['mcp__ms__upload', 'mcp__ms__send'] }),
-    result('mcp__ms__upload', { loaded: ['mcp__ms__ignored'] }),
-    result('tool_search', { loaded: ['mcp__ms__failed'] }, true),
-    { type: 'compaction', summary: 's' },
-    result('tool_search', { loaded: ['mcp__ms__send', 'mcp__ms__events'] }),
-  ]
-  assert.deepEqual(searchLoadedToolNames(entries).sort(), ['mcp__ms__events', 'mcp__ms__send', 'mcp__ms__upload'])
-  assert.deepEqual(searchLoadedToolNames(undefined), [])
 })
 
 function toolsMCPServer(tools, instructions) {

@@ -209,8 +209,9 @@ test('a model that gets dearer early compacts below that size', () => {
   // Its tools are budgeted for that size too, not for the whole window.
   const tiers = (inputTokensAbove) => ({ tiers: [{ inputTokensAbove }] })
   assert.equal(toolBudgetWindow({ ...HAIKU, cost: tiers(100_000) }), 90_000)
-  assert.equal(toolBudgetWindow({ ...SOL, cost: tiers(272_000) }), 1_050_000)
-  assert.equal(toolBudgetWindow(OPUS), 1_000_000)
+  assert.equal(toolBudgetWindow({ ...SOL, cost: tiers(272_000) }), COMPACT_AT_TOKENS)
+  assert.equal(toolBudgetWindow(OPUS), COMPACT_AT_TOKENS)
+  assert.equal(toolBudgetWindow({ contextWindow: 128_000 }), 128_000)
   assert.equal(toolBudgetWindow(undefined), undefined)
 })
 

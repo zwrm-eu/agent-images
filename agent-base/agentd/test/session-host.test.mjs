@@ -757,6 +757,109 @@ test('tools over the budget are found by searching, not declared on every call',
   assert.ok(names.length < 120, `${names.length} tools declared`)
 })
 
+// A connector of 40 tools of 10,000 characters: 40,000 fit, so four are loaded.
+const OFFICE = '/mcp/office'
+async function officeChat(name, extra = {}) {
+  const started = await startHost(extra)
+  platform.serverTools.set(OFFICE, Array.from({ length: 40 }, (_, i) => ({
+    name: `op${i}`, description: `word${i} ${'x'.repeat(9_800)}`, inputSchema: { type: 'object', properties: {} },
+  })))
+  const spec = (more) => platform.spec(name, { mcp_servers: {
+    zwrm: { type: 'http', url: `${platform.url}/mcp/${name}` }, office: { type: 'http', url: platform.url + OFFICE },
+  }, ...more })
+  const r = await started.call('POST', `/s/${name}/v1/sessions`, spec())
+  assert.equal(r.status, 201, JSON.stringify(r.body))
+  return { ...started, spec }
+}
+const officeTools = (body) => body.tools.map((t) => t.function.name).filter((n) => n.startsWith('mcp__office__')).map((n) => n.slice(13)).sort()
+const load = (n) => ({ tool: 'tool_search', args: { query: `mcp__office__op${n}`, limit: 1 } })
+// script answers a chat's model calls in turn; a summary for a compaction is not one of them.
+function script(...answers) {
+  const bodies = []
+  platform.reply = (body) => {
+    if (!body.tools?.length) return 'Summary.'
+    bodies.push(body)
+    return answers[bodies.length - 1] ?? 'Done.'
+  }
+  return bodies
+}
+
+test('loaded tools share a room: a new one takes the place of the one used longest ago, also in a new process', async () => {
+  const { host, call: c, spec } = await officeChat('room', { idle_seconds: 1 })
+  const bodies = script(load(1), load(2), load(3), { tool: 'mcp__office__op1' }, load(4), load(5), load(6))
+  await say(c, 'room', 'Go')
+  await platform.idle('room')
+  const declared = bodies.map(officeTools)
+  assert.deepEqual(declared.slice(0, 4), [[], ['op1'], ['op1', 'op2'], ['op1', 'op2', 'op3']])
+  assert.deepEqual(declared.at(-1), ['op1', 'op4', 'op5', 'op6'])
+  assert.ok(Math.max(...bodies.map((b) => JSON.stringify(b.tools).length)) < 55_000, 'within the room')
+  assert.match(JSON.stringify(bodies.at(-1).messages), /Unloaded to make room: mcp__office__op2/)
+
+  await platform.wait('the process to end', () => host.sessions.size === 0)
+  const last = Math.max(...platform.events.get('room').map((e) => e.seq))
+  await c('POST', '/s/room/v1/sessions', spec({ resume_sdk_session_id: 'transcript', hosted: { continued: true, start_seq: last + 1000 } }))
+  const again = script()
+  await say(c, 'room', 'More')
+  await platform.idle('room', 2)
+  assert.deepEqual(officeTools(again[0]), declared.at(-1))
+})
+
+test('a compaction in the middle of a turn puts away the tools nobody used since', async () => {
+  const { call: c } = await officeChat('shrunk')
+  let bodies = script(load(1), load(2))
+  await say(c, 'shrunk', 'Go')
+  await platform.idle('shrunk')
+  assert.deepEqual(officeTools(bodies.at(-1)), ['op1', 'op2'])
+
+  // A long result on top of a request that nearly filled the window.
+  platform.toolResult = () => [{ type: 'text', text: 'word '.repeat(20_000) }]
+  bodies = script({ tool: 'mcp__zwrm__lookup' })
+  const scripted = platform.reply
+  platform.reply = (body) => {
+    const answer = scripted(body)
+    platform.promptTokens = body.tools?.length && bodies.length === 1 ? 80_000 : 100
+    return answer
+  }
+  await say(c, 'shrunk', 'On')
+  await platform.idle('shrunk', 2)
+  platform.toolResult = undefined
+  platform.promptTokens = undefined
+  assert.equal(platform.of('shrunk', 'context.compacted').length, 1)
+  assert.deepEqual(officeTools(bodies[0]), ['op1', 'op2'])
+  assert.deepEqual(officeTools(bodies[1]), [], 'the request right after the compaction is without them')
+})
+
+test('an answer cut off before its first word is an error, not an empty success', async () => {
+  const { call: c } = await startHost()
+  platform.reply = (body) => (body.tools?.length ? { cut: '' } : 'Summary.')
+  await c('POST', '/s/full/v1/sessions', platform.spec('full'))
+  await say(c, 'full', 'Hi')
+  await platform.idle('full')
+  const [result, ...more] = platform.of('full', 'sdk.result').map((e) => e.payload)
+  assert.deepEqual([result.subtype, result.is_error, more.length], ['error_during_execution', true, 0])
+  assert.match(result.result, /too long/)
+  assert.equal(platform.of('full', 'sdk.assistant').length, 0)
+})
+
+test('the gateway saying no model has room for the prompt compacts the chat and answers', async () => {
+  const { call: c } = await startHost()
+  platform.reply = () => 'word '.repeat(20_000)
+  await c('POST', '/s/over/v1/sessions', platform.spec('over'))
+  await say(c, 'over', 'One')
+  await platform.idle('over')
+  let refused = 0
+  platform.reply = (body) => {
+    if (!body.tools?.length) return 'Summary.'
+    // llmgateway/routing.go, capableModels.
+    if (refused++ === 0) return { refuse: 'The estimated prompt (~250000 tokens) exceeds the context window of every available model.' }
+    return 'Answered.'
+  }
+  await say(c, 'over', 'Two')
+  await platform.idle('over', 2)
+  assert.equal(platform.of('over', 'sdk.result').at(-1).payload.result, 'Answered.')
+  assert.equal(platform.of('over', 'context.compacted').length, 1)
+})
+
 test('a second create for a conversation that is starting waits for the first', async () => {
   const { host, call: c } = await startHost({ spare: 0 })
   const spec = platform.spec('twice')

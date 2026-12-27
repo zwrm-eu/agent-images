@@ -94,6 +94,12 @@ test('turnErrorMessage flags a cycle only when its FINAL assistant message error
   // Interrupts are not errors; empty cycles are not errors.
   assert.equal(turnErrorMessage([{ role: 'assistant', content: [], stopReason: 'aborted' }]), null)
   assert.equal(turnErrorMessage([]), null)
+  // Cut off before a word of the answer, which used to be a success with an
+  // empty result: the chat had no room left. Cut off in its middle, it stands.
+  const cut = (content) => turnErrorMessage([{ role: 'assistant', content, stopReason: 'length' }])
+  assert.match(cut([]), /too long/)
+  assert.match(cut([{ type: 'thinking', thinking: 'hm' }]), /thought until its limit/)
+  assert.equal(cut([{ type: 'text', text: 'The first half' }]), null)
   // An errored call with no text still yields a non-empty reason.
   assert.ok(turnErrorMessage([{ role: 'assistant', content: [], stopReason: 'error' }]))
 })
