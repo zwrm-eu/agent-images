@@ -27,6 +27,7 @@ import {
   runWaitForTask,
   mapOutcome,
   platformToolNames,
+  MEMORY_READS,
 } from './run-tools.mjs'
 
 // The claude names of the platform tools: the in-process server is mounted
@@ -489,9 +490,10 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
   // The platform tools this session gets (#803, #1911), and their claude
   // names. They park the turn and run nothing, so no person is ever asked to
   // approve one, in any mode: allowedTools tells the CLI so, and canUseTool
-  // allows them should it ask anyway.
+  // allows them should it ask anyway. So it is with looking through the
+  // session's own memories.
   const platformTools = platformToolNames(spec)
-  const platformToolIds = new Set(platformTools.map((n) => PLATFORM_PREFIX + n))
+  const unasked = new Set([...platformTools.map((n) => PLATFORM_PREFIX + n), ...MEMORY_READS])
 
   const canUseTool = async (toolName, input, opts = {}) => {
     // After /end, the in-flight turn may still reach for another tool; a new
@@ -500,7 +502,7 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
     if (s.ending) {
       return { behavior: 'deny', message: 'session ended', interrupt: false }
     }
-    if (platformToolIds.has(toolName)) return { behavior: 'allow' }
+    if (unasked.has(toolName)) return { behavior: 'allow' }
     // Full access asks nobody. The CLI still calls this in bypassPermissions
     // for the checks it lets no mode or rule skip: an rm whose target it
     // can't resolve, one on the working directory or a parent of it, a
@@ -588,7 +590,7 @@ export function createClaudeDriver(s, spec, h, { startQuery = query, drainGraceM
     // A question without anyone to answer it, and the web tools of an agent
     // whose internet access is off (claudeDisallowedTools).
     ...(disallowedTools.length > 0 ? { disallowedTools } : {}),
-    ...(platformToolIds.size > 0 ? { allowedTools: [...platformToolIds] } : {}),
+    allowedTools: [...unasked],
     // The Agent SDK defaults to an EMPTY system prompt and no settings files.
     // Interactive sessions want stock Claude Code behavior: the claude_code
     // preset plus the seeded ~/.claude/CLAUDE.md platform instructions ('user')

@@ -33,6 +33,12 @@ export function platformToolNames(spec, prefix = '') {
   return names.map((n) => prefix + n)
 }
 
+// What a session finds and reads its own memories with (the control plane's
+// mcpserver/memory_search.go). They change nothing and show it only what is its
+// own, so nobody is asked to approve them, in any mode: an agent that asked
+// before looking something up would ask before most answers.
+export const MEMORY_READS = ['mcp__zwrm__search_memories', 'mcp__zwrm__read_memory']
+
 // hours renders the cap for the model-facing text ("6 hours", "1 hour").
 const hours = (max) => {
   const h = max / 3600

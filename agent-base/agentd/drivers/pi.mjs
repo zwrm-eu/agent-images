@@ -63,7 +63,7 @@ import {
   toolBudgetChars,
 } from './mcp-bridge.mjs'
 import { buildRunTools } from './pi-run-tools.mjs'
-import { platformToolNames } from './run-tools.mjs'
+import { MEMORY_READS, platformToolNames } from './run-tools.mjs'
 import { evaluateToolPolicy } from './tool-policy.mjs'
 import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, spokenModel, withNote } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
@@ -118,9 +118,9 @@ export const hostedSystemPrompt = (spec) =>
 const WRITE_FILE_TOOL = 'mcp__zwrm__write_file'
 const EDIT_FILE_TOOL = 'mcp__zwrm__edit_file'
 
-// What such a session reads its own skills, memories and files with (the
-// control plane's mcpserver/no_computer.go).
-const HOSTED_READS = ['mcp__zwrm__read_skill', 'mcp__zwrm__read_memory', READ_FILE_TOOL]
+// What such a session reads its own skills and files with (the control
+// plane's mcpserver/no_computer.go).
+const HOSTED_READS = ['mcp__zwrm__read_skill', READ_FILE_TOOL]
 
 // Looks questions up on the web while a deep research runs, and is refused by
 // the control plane otherwise (its mcpserver/research.go).
@@ -255,11 +255,11 @@ export async function createPiDriver(s, spec, h) {
   // The platform tools this session has (#803, #1911): they park the turn
   // and run nothing, so no person is ever asked to approve one, in any mode.
   // tool_search (#2026) runs nothing either: it only loads tool definitions.
-  // Nor does reading the session's own skills and memories, which with a
-  // computer lie there as files the model has been shown.
+  // Nor does looking through the session's own memories, or reading its skills,
+  // which with a computer lie there as files the model has been shown.
   // A deep research (#2511) was the person's own wish, so its rounds don't ask.
   // Nor does saving into a knowledge base (#2818).
-  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, RESEARCH_TOOL, SAVE_KNOWLEDGE_TOOL, ...(hosted ? HOSTED_READS : [])])
+  const platformTools = new Set([...platformToolNames(spec), TOOL_SEARCH, RESEARCH_TOOL, SAVE_KNOWLEDGE_TOOL, ...MEMORY_READS, ...(hosted ? HOSTED_READS : [])])
 
   // The gate extension is registered unconditionally and consults `mode` at
   // call time, so a mid-session mode switch applies to the next tool call —

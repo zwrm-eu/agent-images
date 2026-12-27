@@ -558,8 +558,9 @@ test('the platform server follows the spec gate: runs sleep, task_waits waits, p
   ]) {
     const { fake } = build(spec)
     assert.deepEqual(platformTools(fake.options), want, JSON.stringify(spec))
-    // The CLI is told never to ask about them.
-    assert.deepEqual(fake.options.allowedTools, want ? want.map((n) => `mcp__platform__${n}`) : undefined, JSON.stringify(spec))
+    // The CLI is told never to ask about them, nor about reading its memories.
+    assert.deepEqual(fake.options.allowedTools,
+      [...(want || []).map((n) => `mcp__platform__${n}`), 'mcp__zwrm__search_memories', 'mcp__zwrm__read_memory'], JSON.stringify(spec))
     fake.end()
   }
 })

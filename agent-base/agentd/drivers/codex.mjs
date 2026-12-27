@@ -65,7 +65,7 @@ import {
 } from './codex-tools.mjs'
 import { permissionDecisionPayload, contextUsagePayload } from '../event-payloads.mjs'
 import { todosFromCodexItem } from './todos.mjs'
-import { platformToolNames } from './run-tools.mjs'
+import { MEMORY_READS, platformToolNames } from './run-tools.mjs'
 
 export function isStaleCodexTurnCompletion(doneId, currentTurnId, turnActive) {
   if (!doneId) return false
@@ -362,8 +362,8 @@ export async function createCodexDriver(s, spec, h) {
   const gateByCodexRequest = new Map()
   // The platform tools this session declares (#803, #1911), by canonical
   // name: they park the turn and run nothing, so no person is ever asked to
-  // approve one, in any mode.
-  const platformTools = new Set(platformToolNames(spec, 'mcp__platform__'))
+  // approve one, in any mode; nor looking through its own memories.
+  const platformTools = new Set([...platformToolNames(spec, 'mcp__platform__'), ...MEMORY_READS])
   // Exactly one result per turn: a turn that both errors and completes must
   // not emit twice. A flag rather than an id comparison, because a turn whose
   // id we never learned would compare equal (null === null) to the next one.

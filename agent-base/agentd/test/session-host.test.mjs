@@ -419,21 +419,21 @@ test('a session without any tool has none of pi\'s own either', async () => {
 
 test('reading its own skills and memories asks nobody, anything else does', async () => {
   const { call: c } = await startHost()
-  platform.tools.push({ name: 'read_skill', description: 'Reads a skill', inputSchema: { type: 'object', properties: {} } })
+  for (const name of ['read_skill', 'search_memories']) platform.tools.push({ name, description: 'Reads', inputSchema: { type: 'object', properties: {} } })
   platform.reply = (body) => {
     const n = body.messages.filter((m) => m.role === 'tool').length
-    return n === 0 ? { tool: 'mcp__zwrm__read_skill' } : n === 1 ? { tool: 'mcp__zwrm__lookup', args: { q: 'x' } } : 'Done.'
+    return n === 0 ? { tool: 'mcp__zwrm__read_skill' } : n === 1 ? { tool: 'mcp__zwrm__search_memories' } : n === 2 ? { tool: 'mcp__zwrm__lookup', args: { q: 'x' } } : 'Done.'
   }
   try {
     await c('POST', '/s/reads/v1/sessions', platform.spec('reads', { permission_mode: 'default' }))
     await say(c, 'reads', 'Use your skill')
     const [asked] = await platform.wait('the question', () => platform.of('reads', 'permission.request').length > 0 && platform.of('reads', 'permission.request'))
     assert.match(JSON.stringify(asked.payload), /lookup/)
-    assert.deepEqual(platform.toolCalls.filter((t) => t.session === 'reads').map((t) => t.name), ['read_skill'])
+    assert.deepEqual(platform.toolCalls.filter((t) => t.session === 'reads').map((t) => t.name), ['read_skill', 'search_memories'])
     await c('POST', `/s/reads/v1/sessions/reads/permissions/${asked.payload.request_id}`, { behavior: 'allow' })
     await platform.idle('reads')
   } finally {
-    platform.tools.pop()
+    platform.tools.splice(-2)
   }
 })
 
