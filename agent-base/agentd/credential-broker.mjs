@@ -23,7 +23,6 @@ const GATEWAY_SERVER = /^\/v1\/mcp\/[^/]+\/[^/]+$/
 // on the stable port, so chats, runs and a harness someone starts in a
 // terminal all go the same way. Only these calls exist here: anything else a
 // harness sends to its base URL (Claude Code's HEAD /api/hello) is a 404.
-export const VENDOR_BASE = { anthropic: '/anthropic' }
 const VENDOR_ROUTES = new Map([
   ['/anthropic/v1/messages', '/v1/anthropic/v1/messages'],
   ['/anthropic/v1/messages/count_tokens', '/v1/anthropic/v1/messages/count_tokens'],

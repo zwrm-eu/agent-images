@@ -1254,7 +1254,7 @@ export async function createCodexDriver(s, spec, h) {
     }
   }
 
-  function sendSteer(text, retriesLeft = 1) {
+  function sendSteer(text) {
     const myGen = abortGen
     const expectedTurnId = currentTurnId
     if (!expectedTurnId) {
@@ -1268,14 +1268,10 @@ export async function createCodexDriver(s, spec, h) {
         // retried as a new turn. Matching on the error text instead would
         // fail the whole SESSION whenever that wording drifts — losing a
         // conversation over a message that arrived a millisecond late.
-        if (retriesLeft > 0) {
-          h.log(`codex steer failed, delivering as a new turn: ${err?.message || err}`)
-          turnActive = false
-          currentTurnId = null
-          startTurn(text)
-          return
-        }
-        chain(() => fail(err))
+        h.log(`codex steer failed, delivering as a new turn: ${err?.message || err}`)
+        turnActive = false
+        currentTurnId = null
+        startTurn(text)
       })
   }
 

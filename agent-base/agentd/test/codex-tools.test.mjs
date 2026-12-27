@@ -93,12 +93,6 @@ test('the fingerprint tracks the CONNECTOR set only', () => {
   assert.notEqual(a, connectorFingerprint({ github: {}, slack: {}, jira: {} }), 'attaching one is a change')
   assert.equal(connectorFingerprint({}), '')
   assert.equal(connectorFingerprint(undefined), '')
-
-  // The decisive property: it does not depend on session kind. A run declares
-  // the platform sleep tools and a chat declares none, so a tool-list
-  // fingerprint made chat and runs on one workspace disagree forever — every
-  // alternation between them discarded the conversation.
-  assert.equal(connectorFingerprint({ zwrm: {} }), connectorFingerprint({ zwrm: {} }))
 })
 
 test('wait_for_task rides the platform wire name and follows the spec gate (#1911)', () => {

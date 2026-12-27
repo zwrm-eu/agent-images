@@ -4,7 +4,6 @@
 // loaded only one.
 
 import { badRequest } from './http-api.mjs'
-import { TOOL_POLICIES } from './drivers/tool-policy.mjs'
 
 export const PERMISSION_MODES = new Set(['default', 'acceptEdits', 'plan', 'bypassPermissions'])
 
@@ -47,16 +46,6 @@ export function checkCreate(spec, { modes, hosted = false }) {
   // quietly substituting claude runs the wrong harness on the wrong
   // credentials, which is exactly how a codex session reached Anthropic with
   // an OpenAI model id and came back 404 model_not_found (#1160).
-  // Tool policy (#1330): reject an unknown value or a harness whose driver
-  // does not enforce it, at create time — accepting and then running the
-  // session unrestricted would defeat the policy's whole point. Only the pi
-  // driver's gate consults spec.tool_policy today.
-  if (spec.tool_policy && !TOOL_POLICIES.has(spec.tool_policy)) {
-    throw badRequest(`unknown tool_policy '${spec.tool_policy}' (known: ${[...TOOL_POLICIES].join(', ')})`)
-  }
-  if (spec.tool_policy && spec.harness !== 'pi') {
-    throw badRequest(`tool_policy is only enforced on the pi harness, not '${spec.harness || 'claude'}'`)
-  }
   if (spec.harness && !Object.hasOwn(modes, spec.harness)) {
     throw badRequest(
       `this daemon build cannot host the '${spec.harness}' harness ` +

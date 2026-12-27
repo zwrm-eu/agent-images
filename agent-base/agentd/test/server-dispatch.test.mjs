@@ -23,6 +23,7 @@ import { dirname, join } from 'node:path'
 import { DRIVERS, HARNESSES, HARNESS_CAPS, unsupportedPermissionMode } from '../drivers/registry.mjs'
 import { SUPPORTED_PERMISSION_MODES as PI_MODES } from '../drivers/pi.mjs'
 import { SUPPORTED_PERMISSION_MODES as CODEX_MODES } from '../drivers/codex.mjs'
+import { inOrder } from './source-order.mjs'
 
 const SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs')
 const CLAUDE_DRIVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'drivers', 'claude.mjs')
@@ -330,14 +331,12 @@ test('task-waits (#1911): advertised next to the other caps', async () => {
 test('a member\'s message ends a task wait once it is taken; a platform message does not (#1911)', async () => {
   const src = await readFile(SERVER, 'utf8')
   const message = handlerBody(src, 'handleMessage')
-  const cancel = message.indexOf('if (!platform) cancelPendingParks(s, NEW_MESSAGE, NEW_MESSAGE_CANCELS)')
-  assert.ok(cancel !== -1, 'handleMessage must cancel task parks for a member\'s message, guarded on the platform source')
-  const queue = message.indexOf('s.driver.queueMessage(')
-  const refused = message.indexOf("return send(res, 409, { error: 'session is not accepting messages'")
-  const emitted = message.indexOf('emitUserMessage(s, visibleMessage)')
-  const accepted = message.lastIndexOf('send(res, 202, { queued: true, ')
-  assert.ok(queue < cancel && refused < cancel && emitted < cancel, 'only once the message is taken and on the timeline')
-  assert.ok(cancel < accepted, 'before the 202')
+  const cancel = 'if (!platform) cancelPendingParks(s, NEW_MESSAGE, NEW_MESSAGE_CANCELS)'
+  assert.ok(message.includes(cancel), 'handleMessage must cancel task parks for a member\'s message, guarded on the platform source')
+  for (const taken of ['s.driver.queueMessage(', "return send(res, 409, { error: 'session is not accepting messages'", 'emitUserMessage(s, visibleMessage)']) {
+    inOrder(message, [taken, cancel], 'only once the message is taken and on the timeline')
+  }
+  assert.ok(message.indexOf(cancel) < message.lastIndexOf('send(res, 202, { queued: true, '), 'before the 202')
   assert.equal(message.split('cancelPendingParks(').length, 2, 'one cancel in handleMessage')
   assert.match(src, /import \{[^}]*\bNEW_MESSAGE\b[^}]*\bNEW_MESSAGE_CANCELS\b[^}]*\} from '\.\/drivers\/run-tools\.mjs'/)
 })
@@ -361,10 +360,7 @@ test('pi never asks a person to approve a platform tool, and builds them by the 
   // pi SDK and a model to construct.
   const src = await readFile(PI_DRIVER, 'utf8')
   assert.match(src, /const platformTools = new Set\(\[\.\.\.platformToolNames\(spec\), TOOL_SEARCH, RESEARCH_TOOL, SAVE_KNOWLEDGE_TOOL, \.\.\.MEMORY_READS, \.\.\.\(hosted \? HOSTED_READS : \[\]\)\]\)/)
-  const policy = src.indexOf('if (spec.tool_policy) {')
-  const allow = src.indexOf('if (platformTools.has(ev.toolName) && !forceConfirm) return undefined')
-  const ask = src.indexOf("s.pusher.emit('permission.request'")
-  assert.ok(policy !== -1 && allow > policy && ask > allow, 'after the tool policy, before any permission request')
+  inOrder(src, ['if (platformTools.has(ev.toolName)) return undefined', "s.pusher.emit('permission.request'"], 'before any permission request')
   assert.match(src, /\.\.\.buildRunTools\(s, h, spec\)\]/, 'the tools come from the shared spec gate, not an interactive check')
 })
 
@@ -427,8 +423,7 @@ test('every wait in a retire is bounded, and one that fails exits the daemon (#2
   assert.doesNotMatch(retire, /await d\.(shutdownStop|forceStop)\(\)/, 'the stop must be bounded too')
   assert.equal(retire.split('settledWithin(').length, 4, 'grace, the stop, and the wait after it')
   const abandon = handlerBody(src, 'abandonDaemon')
-  assert.ok(abandon.indexOf("'session.error'") < abandon.indexOf('s.pusher.drain(') &&
-    abandon.indexOf('s.pusher.drain(') < abandon.indexOf('process.exit(1)'), 'the error reaches the CP before the daemon exits')
+  inOrder(abandon, ["'session.error'", 's.pusher.drain(', 'process.exit(1)'], 'the error reaches the CP before the daemon exits')
 })
 
 test('a mode change waits while the chat\'s sharing changes (#2004)', async () => {

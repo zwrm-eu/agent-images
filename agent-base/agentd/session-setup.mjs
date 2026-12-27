@@ -91,21 +91,17 @@ export function parseSetup(body, now = Date.now()) {
   }
 }
 
-// applySetupFields writes a set-up's fields into spec in place: the session
-// a seeding home still defers is constructed from that object.
-export function applySetupFields(spec, fields) {
-  spec.append_system_prompt = fields.append_system_prompt
-  spec.instructions_scope = fields.instructions_scope
-  spec.opencode_catalog_live = fields.opencode_catalog_live
-  if (fields.opencode_models) spec.opencode_models = fields.opencode_models
-  else delete spec.opencode_models
-  return spec
-}
-
 // setupSpec is the spec the rebuilt harness starts from: the session's own,
 // with the set-up's fields, resuming the conversation it was in.
 export function setupSpec(spec, fields, resumeHandle) {
-  const next = applySetupFields({ ...spec }, fields)
+  const next = {
+    ...spec,
+    append_system_prompt: fields.append_system_prompt,
+    instructions_scope: fields.instructions_scope,
+    opencode_catalog_live: fields.opencode_catalog_live,
+  }
+  if (fields.opencode_models) next.opencode_models = fields.opencode_models
+  else delete next.opencode_models
   if (resumeHandle) next.resume_sdk_session_id = resumeHandle
   return next
 }

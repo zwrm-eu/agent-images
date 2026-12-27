@@ -64,7 +64,6 @@ import {
 } from './mcp-bridge.mjs'
 import { buildRunTools } from './pi-run-tools.mjs'
 import { MEMORY_READS, platformToolNames } from './run-tools.mjs'
-import { evaluateToolPolicy } from './tool-policy.mjs'
 import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, spokenModel, withNote } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
@@ -272,22 +271,9 @@ export async function createPiDriver(s, spec, h) {
         // new pending prompt would wedge the wind-down forever, so deny
         // immediately (no permission.request — nobody is left to answer it).
         if (s.ending) return { block: true, reason: 'session ended' }
-        // Tool policy (#1330) rules ahead of the permission mode: a blocked
-        // tool is refused in EVERY mode, and a confirm verdict (destructive
-        // zwrm subcommand) forces the permission prompt below even in
-        // bypassPermissions / auto-approve. Unattended runs have nobody to
-        // answer a prompt, so the evaluator downgrades confirm to a block
-        // there instead of wedging the turn.
-        let forceConfirm = false
-        if (spec.tool_policy) {
-          const verdict = evaluateToolPolicy(spec.tool_policy, ev.toolName, ev.input,
-            { interactive: Boolean(spec.interactive) })
-          if (verdict.block) return { block: true, reason: verdict.reason }
-          forceConfirm = Boolean(verdict.confirm)
-        }
-        if (platformTools.has(ev.toolName) && !forceConfirm) return undefined
-        if (mode === 'bypassPermissions' && !forceConfirm && !h.isEscalatedTool(ev.toolName, spec.escalate_servers)) return undefined
-        if (spec.auto_approve && !forceConfirm && !h.isEscalatedTool(ev.toolName, spec.escalate_servers)) {
+        if (platformTools.has(ev.toolName)) return undefined
+        if (mode === 'bypassPermissions' && !h.isEscalatedTool(ev.toolName, spec.escalate_servers)) return undefined
+        if (spec.auto_approve && !h.isEscalatedTool(ev.toolName, spec.escalate_servers)) {
           return undefined
         }
         const requestId = randomUUID()

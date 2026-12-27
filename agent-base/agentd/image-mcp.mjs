@@ -94,8 +94,6 @@ export function parseManifest(slug, text) {
 // broker-activated) session spec. Rules:
 //  - a server the control plane sent wins on a slug collision: the CP's set
 //    is the agent's configured connectors, the image's is a default;
-//  - a session under a tool_policy gets none — the policy confines the
-//    platform assistant to driving zwrm, and an image tool would widen it;
 //  - `escalate: true` adds the slug to spec.escalate_servers, so on
 //    unattended runs the server's tools pause for a human exactly like an
 //    escalated connector (isEscalatedTool matches by mcp__<slug> prefix).
@@ -104,7 +102,7 @@ export function parseManifest(slug, text) {
 //    here — what the CP does when a connector escalates (agentrun
 //    session_runner.go); session.started reports the mode back to the row.
 export function withImageServers(spec, image, log = () => {}) {
-  if (spec.tool_policy || Object.keys(image.servers).length === 0) return spec
+  if (Object.keys(image.servers).length === 0) return spec
   const servers = { ...(spec.mcp_servers || {}) }
   const added = []
   for (const [slug, cfg] of Object.entries(image.servers)) {

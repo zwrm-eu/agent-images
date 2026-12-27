@@ -8,7 +8,6 @@ import {
   classifyOpenCodeError,
   gateInputFor,
   initPayload,
-  isReservedMCPServer,
   partialPayload,
   resultPayload,
   textPayload,
@@ -89,11 +88,6 @@ test('error taxonomy: auth, rate limit, crash, abort, default', () => {
   assert.equal(classifyOpenCodeError(new Error('opencode serve exited (code 1)')).cause, 'crashed')
   assert.equal(classifyOpenCodeError({ name: 'MessageAbortedError', message: 'x' }).cause, 'error')
   assert.equal(classifyOpenCodeError(new Error('something else')).cause, 'error')
-})
-
-test('the reserved platform server slug is zwrm alone', () => {
-  assert.equal(isReservedMCPServer('zwrm'), true)
-  assert.equal(isReservedMCPServer('github'), false)
 })
 
 // ---- #1392 additions --------------------------------------------------------

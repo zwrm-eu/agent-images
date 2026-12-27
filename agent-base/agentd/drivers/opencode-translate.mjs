@@ -212,13 +212,6 @@ export function classifyOpenCodeError(err) {
   return { cause: 'error', message: shortMsg, detail: raw }
 }
 
-// Reserved MCP server slug: the platform session server (save_skill /
-// save_memory). Its absence is survivable — the #1063 precedent — so the
-// pre-#1392 stopgap ignores it rather than refusing the session.
-export function isReservedMCPServer(slug) {
-  return slug === 'zwrm'
-}
-
 // ---- #1392: native-MCP connectors, session config, canonical names ----------
 
 // canonicalOpenCodeToolName maps OpenCode's MCP wire name (`<slug>_<tool>`)

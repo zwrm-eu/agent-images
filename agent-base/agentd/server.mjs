@@ -67,7 +67,6 @@ import {
 } from './session-setup.mjs'
 import { END_IDLE_GRACE_MS, END_POLL_MS, END_STOP_GRACE_MS, endOverdue } from './session-end.mjs'
 import { loadImageMCPServers, withImageServers } from './image-mcp.mjs'
-import { computerState } from './computer.mjs'
 import { codexLoginClient } from './drivers/codex-login.mjs'
 import { hostedFetch, IdleRelease, Transcript } from './hosted.mjs'
 import {
@@ -1582,7 +1581,7 @@ const server = createServer(async (req, res) => {
         // workspace is re-seeded, the harness restarts in place on the new
         // instructions, resuming the conversation (session.setup_applied).
         // Without it the CP ends the session to change its set-up.
-        caps: ['mcp', 'escalation', 'tool-asks', 'files', 'file-search', 'message-context', 'bulk-attachments', 'park', 'reclaim', 'skillfetch', 'pi-multiprovider', 'pi-gateway', 'opencode-gateway', 'background-tasks', 'tool-policy', 'agent-identity', 'commands', 'shell', 'model-switch', 'compact', 'image-mcp', 'desktop', 'speaker-attribution', 'session-instructions', 'platform-messages', 'task-questions', 'task-waits', 'session-setup', ...HARNESS_CAPS],
+        caps: ['mcp', 'escalation', 'tool-asks', 'files', 'file-search', 'message-context', 'bulk-attachments', 'park', 'reclaim', 'skillfetch', 'pi-multiprovider', 'pi-gateway', 'opencode-gateway', 'background-tasks', 'agent-identity', 'commands', 'shell', 'model-switch', 'compact', 'image-mcp', 'desktop', 'speaker-attribution', 'session-instructions', 'platform-messages', 'task-questions', 'task-waits', 'session-setup', ...HARNESS_CAPS],
         active_session: session && !isDone(session) ? session.id : null,
         state: session?.state ?? null,
         harness: session?.harness ?? null,
@@ -1600,7 +1599,6 @@ const server = createServer(async (req, res) => {
         // a turn's result (background subagents / shells). The idle-suspend
         // sweep and the run reaper defer while this is non-zero.
         background_tasks: session ? countBackgroundTasks(session.backgroundTasks) : 0,
-        ...await computerState(),
       })
     }
 

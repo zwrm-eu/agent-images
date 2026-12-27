@@ -758,11 +758,16 @@ test('tools over the budget are found by searching, not declared on every call',
 })
 
 test('a second create for a conversation that is starting waits for the first', async () => {
-  const { call: c } = await startHost({ spare: 0 })
+  const { host, call: c } = await startHost({ spare: 0 })
   const spec = platform.spec('twice')
-  const [one, two] = await Promise.all([c('POST', '/s/twice/v1/sessions', spec), c('GET', '/s/twice/healthz')])
-  assert.equal(one.status, 201)
-  assert.equal(two.status, 200)
+  const first = c('POST', '/s/twice/v1/sessions', spec)
+  await platform.wait('the first create to take a process', () => host.sessions.has('twice'))
+  const slot = host.sessions.get('twice')
+  const two = await c('POST', '/s/twice/v1/sessions', spec)
+  assert.equal((await first).status, 201)
+  assert.equal(two.status, 409, JSON.stringify(two.body))
+  assert.equal(two.body.error, 'a session is already active')
+  assert.deepEqual([...host.slots], [slot], 'one process for both')
 })
 
 test('a spare that waited longer than a conversation may last still takes one, and the conversation gets its full time', async () => {

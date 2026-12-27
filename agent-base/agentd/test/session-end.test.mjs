@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 
 import { END_IDLE_GRACE_MS, endOverdue } from '../session-end.mjs'
+import { inOrder } from './source-order.mjs'
 
 const NOW = 1_000_000
 
@@ -58,7 +59,7 @@ test('the bound ends well inside the wait of a client that ended the chat', () =
 test('every End arms the bound, and a stopped harness still ends the session', async () => {
   const src = await readFile(new URL('../server.mjs', import.meta.url), 'utf8')
   const end = src.slice(src.indexOf('\nfunction endSession('), src.indexOf('\nfunction armEndTimer('))
-  assert.ok(end.indexOf('s.driver.beginEnd()') < end.indexOf('armEndTimer(s)'), 'endSession arms the timer after beginEnd')
+  inOrder(end, ['s.driver.beginEnd()', 'armEndTimer(s)'], 'endSession arms the timer after beginEnd')
   const force = src.slice(src.indexOf('\nasync function forceEnd('), src.indexOf('\n// ---- Live set-up change'))
   const retire = force.indexOf('await retireDriver(s, END_STOP_GRACE_MS')
   const synced = force.indexOf('await persist(s)')

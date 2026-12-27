@@ -6,7 +6,7 @@
 
 import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { confined, prepareDirectories, SessionHost } from '../session-host.mjs'
 import { FakePlatform } from './fake-platform.mjs'
 
@@ -282,5 +282,4 @@ test('when memory runs short the largest conversation ends', { skip }, async () 
   }
   assert.ok(host.sessions.has('c1'))
   assert.ok(!host.sessions.has('h5'))
-  assert.ok(readdirSync(DIR).length >= 1)
 })

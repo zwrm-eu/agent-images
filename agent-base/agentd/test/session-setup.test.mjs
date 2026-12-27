@@ -4,7 +4,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  applySetupFields,
   filterHeld,
   heldMessage,
   keepsInput,
@@ -96,13 +95,9 @@ test("the rebuilt spec is the session's own with the set-up's fields, resuming t
   assert.deepEqual(next.mcp_servers, { a: {} })
   assert.equal(spec.append_system_prompt, 'private', 'the old spec is left alone')
   assert.equal(setupSpec(spec, setup.fields, null).resume_sdk_session_id, 'old')
-})
-
-test('a starting session takes the fields into the spec its construction reads', () => {
-  const spec = { append_system_prompt: 'private' }
-  const fields = parseSetup({ setup_id: 'su', append_system_prompt: 'shared', opencode_models: { m: {} }, opencode_catalog_live: true }).fields
-  assert.equal(applySetupFields(spec, fields), spec)
-  assert.deepEqual(spec, { append_system_prompt: 'shared', instructions_scope: '', opencode_models: { m: {} }, opencode_catalog_live: true })
+  const own = parseSetup({ setup_id: 'su', opencode_models: { m: {} }, opencode_catalog_live: true })
+  assert.deepEqual(setupSpec(spec, own.fields, null).opencode_models, { m: {} })
+  assert.equal(setupSpec(spec, own.fields, null).opencode_catalog_live, true)
 })
 
 test("keep_held_from keeps that member's input and the control plane's own", () => {

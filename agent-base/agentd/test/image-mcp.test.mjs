@@ -90,9 +90,7 @@ test('withImageServers: escalation leaves interactive and non-bypass sessions\' 
   assert.equal(quiet.permission_mode, undefined, 'no escalating server, no mode change')
 })
 
-test('withImageServers: no servers or a tool_policy session leaves the spec alone', () => {
+test('withImageServers: no servers leaves the spec alone', () => {
   const spec = { session_id: 's', mcp_servers: {} }
   assert.equal(withImageServers(spec, { servers: {}, escalate: [] }), spec)
-  const policied = { session_id: 's', tool_policy: 'platform', mcp_servers: {} }
-  assert.equal(withImageServers(policied, image), policied)
 })
