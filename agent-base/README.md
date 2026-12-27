@@ -45,7 +45,6 @@ Create a GitHub repo with:
 ```
 your-template/
   Dockerfile              # Extends this base image
-  zwrm-template.toml      # Optional metadata
   README.md
 ```
 
@@ -64,19 +63,6 @@ USER agent
 
 # Install packages as the agent user
 RUN pip install --user torch numpy pandas scikit-learn jupyter
-```
-
-### Optional Metadata (`zwrm-template.toml`)
-
-```toml
-[template]
-name = "Python ML"
-description = "Python machine learning environment with PyTorch"
-author = "yourname"
-icon = "brain"
-tags = ["python", "ml", "pytorch"]
-default_size = "performance-4x"
-min_size = "performance-2x"
 ```
 
 ## Shipping MCP Servers With a Template
