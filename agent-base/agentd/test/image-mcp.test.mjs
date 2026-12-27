@@ -22,7 +22,7 @@ test('parseManifest rejects bad names, reserved slugs and malformed fields', () 
   for (const slug of ['Browser', 'has_underscore', '-lead', 'trail-', '']) {
     assert.throws(() => parseManifest(slug, ok), /invalid server name/, slug)
   }
-  for (const slug of ['zwrm', 'platform']) assert.throws(() => parseManifest(slug, ok), /reserved/)
+  for (const slug of ['zwrm', 'platform', 'device']) assert.throws(() => parseManifest(slug, ok), /reserved/)
   assert.throws(() => parseManifest('x', '{"command":"npx"}'), /absolute path/)
   assert.throws(() => parseManifest('x', '[]'), /JSON object/)
   assert.throws(() => parseManifest('x', '{"command":"/bin/x","args":"--a"}'), /args/)

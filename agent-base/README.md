@@ -84,8 +84,8 @@ USER agent
 Manifest fields: `command` (absolute path, required), `args` (string array),
 `env` (string map, merged over the session environment), and `escalate`
 (`true` makes the server's tools pause for approval on unattended runs).
-Names follow connector slug rules (lowercase letters, digits, dashes); `zwrm`
-and `platform` are reserved, and a connector with the same name takes
+Names follow connector slug rules (lowercase letters, digits, dashes); `zwrm`,
+`platform` and `device` are reserved, and a connector with the same name takes
 precedence. Install the server into the image — a command that downloads on
 first use (`npx -y ...`) misses the startup budget and is skipped.
 

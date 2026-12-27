@@ -110,6 +110,12 @@ export class OpenCodeServer {
           resolve(m[1].replace(/\/$/, ''))
         }
       })
+      // A process that never started has no exit event.
+      child.once('error', (err) => {
+        this.markGone()
+        clearTimeout(timer)
+        reject(new Error(`could not start ${this.opts.bin} in ${this.opts.cwd}: ${err.message}`))
+      })
       child.once('exit', () => {
         clearTimeout(timer)
         reject(new Error(`opencode serve exited before listening: ${stderrTail.trim().slice(-300)}`))
@@ -176,8 +182,9 @@ export class OpenCodeServer {
         // (review) — a wedged session with no error on any surface.
         let delivered = false
         let buf = ''
+        const decoder = new TextDecoder()
         for await (const chunk of res.body) {
-          buf += Buffer.from(chunk).toString('utf8')
+          buf += decoder.decode(chunk, { stream: true })
           let at
           while ((at = buf.indexOf('\n\n')) >= 0) {
             const frame = buf.slice(0, at)

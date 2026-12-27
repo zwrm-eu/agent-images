@@ -48,7 +48,7 @@ import {
 } from './opencode-translate.mjs'
 import { normalizeTodos } from './todos.mjs'
 import { asksQuestions, opencodeQuestionInput, opencodeQuestionReply } from './questions.mjs'
-import { commandPrompt, normalizeCommandList, resolveCommand, pendingWithTimeout } from '../session-control.mjs'
+import { commandPrompt, normalizeCommandList, resolveCommand } from '../session-control.mjs'
 import { platformToolNames } from './run-tools.mjs'
 
 // Bounded teardown (the codex rule): a wedged server must not hang
@@ -251,6 +251,9 @@ export async function createOpenCodeDriver(s, spec, h) {
   // Text parts stream by growing in place: keep the emitted length per part
   // for delta extraction, and the flushed length for the boundary flush.
   let textParts = new Map() // partID -> {text, emittedLen, flushedLen}
+  // The model's thinking streams as deltas like its answer; a part's type is
+  // only on the message.part.updated that opens it.
+  const reasoningParts = new Set()
   // OpenCode ask id -> platform pending entry exists (the ask id IS the
   // platform request_id); tracked to reply-reject on interrupt/shutdown.
   const openAsks = new Set()
@@ -295,6 +298,7 @@ export async function createOpenCodeDriver(s, spec, h) {
     lastTokens = null
     toolEmitted = new Map()
     textParts = new Map()
+    reasoningParts.clear()
     msgRoles.clear()
     clearStallWatch()
   }
@@ -582,7 +586,7 @@ export async function createOpenCodeDriver(s, spec, h) {
           // dropping it lost the prefix until a full-text update arrived.
           const partID = props.partID ?? props.part?.id
           const delta = props.delta ?? ''
-          if (!partID || typeof delta !== 'string' || !delta) break
+          if (!partID || typeof delta !== 'string' || !delta || reasoningParts.has(partID)) break
           let t = textParts.get(partID)
           if (!t) {
             t = { text: '', emittedLen: 0, flushedLen: 0 }
@@ -626,6 +630,7 @@ export async function createOpenCodeDriver(s, spec, h) {
               lastText = full
             }
           } else if (part.type === 'reasoning') {
+            reasoningParts.add(part.id)
             // Emitted once, when finished (time.end); deltas are noise the
             // transcript never renders for other harnesses either.
             if (part.time?.end && !toolEmitted.has(`reasoning:${part.id}`)) {
@@ -656,6 +661,7 @@ export async function createOpenCodeDriver(s, spec, h) {
                 s.pusher.emit('sdk.assistant', toolUsePayload(named, currentModel()))
               }
               toolEmitted.set(callID, 'result')
+              toolInputs.delete(callID)
               s.pusher.emit('sdk.user', toolResultPayload(named))
               // OpenCode executes todowrite itself, so a completed call IS
               // the adopted list — it feeds the platform task list (#1424)
@@ -1013,15 +1019,16 @@ export async function createOpenCodeDriver(s, spec, h) {
       if (compacting) throw Object.assign(new Error('a compaction is already in flight'), { status: 409 })
       // The event usually precedes the response; a late one gets a moment
       // so it is not recorded as a second, automatic compaction.
-      const slot = pendingWithTimeout(2_000, 'session.compacted did not arrive')
-      slot.promise.catch(() => {})
+      const slot = Promise.withResolvers()
       compacting = slot
       try {
         await server.request('POST', `/session/${ocSessionId}/summarize`, {
           providerID: OPENCODE_PROVIDER_ID,
           modelID: spec.model || currentModel(),
         }, { timeoutMS: COMPACT_TIMEOUT_MS })
-        await slot.promise.catch(() => {})
+        const grace = setTimeout(slot.resolve, 2_000)
+        await slot.promise
+        clearTimeout(grace)
       } catch (err) {
         throw Object.assign(new Error(`opencode compaction failed: ${err?.message || err}`), { status: 502 })
       } finally {

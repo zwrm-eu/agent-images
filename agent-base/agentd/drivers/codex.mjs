@@ -1423,6 +1423,7 @@ export async function createCodexDriver(s, spec, h) {
     async compact({ instructions } = {}) {
       if (compacting) throw Object.assign(new Error('a compaction is already in flight'), { status: 409 })
       const slot = pendingWithTimeout(COMPACT_TIMEOUT_MS, 'compaction timed out')
+      slot.promise.catch(() => {}) // it may fail while the request is still unanswered
       compacting = slot
       turnError = null
       compactInstructions = instructions || ''
@@ -1430,7 +1431,7 @@ export async function createCodexDriver(s, spec, h) {
       // A new compaction settles any signal still owed from the last one.
       owedSignal = false
       try {
-        await rpc.request('thread/compact/start', { threadId })
+        await rpc.request('thread/compact/start', { threadId }, { timeoutMS: COMPACT_TIMEOUT_MS })
       } catch (err) {
         compacting = null
         slot.reject(err)

@@ -162,6 +162,51 @@ test('setModel re-points the NEXT prompt_async on the same server-side session (
   }
 })
 
+test('a compaction longer than the grace period still consumes an event that comes after the response', async () => {
+  const fake = await startFakeOpenCode({ summarizeMS: 2100 })
+  try {
+    const { driver, events } = await build(fake)
+    driver.start()
+    await driver.compact()
+    await new Promise((r) => setTimeout(r, 100))
+    assert.deepEqual(ofType(events, 'context.compacted').map((e) => e.payload), [{ trigger: 'manual' }])
+    fake.assertNoViolations(assert)
+  } finally {
+    await fake.close()
+  }
+})
+
+// The order the pinned server streams a part in: message.part.updated with an
+// empty text opens it, then its deltas, for thinking and answer alike.
+test('streamed thinking stays out of the answer', async () => {
+  const fake = await startFakeOpenCode()
+  try {
+    const { s, driver, events } = await build(fake)
+    driver.start()
+    driver.queueMessage('go')
+    await until(events, () => fake.state.prompts.length === 1, 'prompt')
+    const sessionID = s.sdkSessionId
+    const part = (id, type, text, end) => fake.emit('message.part.updated', { sessionID, part: { id, sessionID, messageID: 'msg1', type, text, time: { start: 1, ...(end ? { end } : {}) } } })
+    const delta = (partID, text) => fake.emit('message.part.delta', { sessionID, messageID: 'msg1', partID, field: 'text', delta: text })
+    part('r1', 'reasoning', '')
+    delta('r1', 'let me ')
+    delta('r1', 'think')
+    part('r1', 'reasoning', 'let me think', 2)
+    part('t1', 'text', '')
+    delta('t1', 'the ')
+    delta('t1', 'answer')
+    part('t1', 'text', 'the answer', 3)
+    fake.emit('session.idle', { sessionID })
+    await until(events, (ev) => ofType(ev, 'sdk.result').length === 1, 'the result')
+    assert.equal(ofType(events, 'sdk.partial').map((e) => e.payload.event.delta.text).join(''), 'the answer')
+    assert.deepEqual(ofType(events, 'sdk.assistant').map((e) => e.payload.message.content[0].type), ['thinking', 'text'])
+    assert.equal(ofType(events, 'sdk.result')[0].payload.result, 'the answer')
+    fake.assertNoViolations(assert)
+  } finally {
+    await fake.close()
+  }
+})
+
 test('compact summarizes on the server-side session with the session model; the event is consumed, not recorded twice (#1553)', async () => {
   const fake = await startFakeOpenCode()
   try {

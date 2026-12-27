@@ -16,7 +16,7 @@
 // at the pinned tag).
 import { createServer } from 'node:http'
 
-export async function startFakeOpenCode({ password = 'test', expectProvider = 'zwrm', commands, eventDelayMS = 0 } = {}) {
+export async function startFakeOpenCode({ password = 'test', expectProvider = 'zwrm', commands, eventDelayMS = 0, summarizeMS = 0 } = {}) {
   const state = {
     sessions: new Map(), // id -> {id, cost, tokens}
     prompts: [], // validated prompt bodies, in order
@@ -163,8 +163,15 @@ export async function startFakeOpenCode({ password = 'test', expectProvider = 'z
         }
         state.summaries.push(body)
         const line = `data: ${JSON.stringify({ type: 'session.compacted', properties: { sessionID: sess.id } })}\n\n`
-        for (const c of sseClients) c.write(line)
-        res.writeHead(200, { 'content-type': 'application/json' }).end('true')
+        const compacted = () => { for (const c of sseClients) c.write(line) }
+        const answer = () => res.writeHead(200, { 'content-type': 'application/json' }).end('true')
+        if (summarizeMS > 0) {
+          // A long summary whose event arrives after the response.
+          setTimeout(() => { answer(); setTimeout(compacted, 50) }, summarizeMS)
+        } else {
+          compacted()
+          answer()
+        }
         return
       }
       if (req.method === 'POST' && parts[2] === 'permissions' && parts.length === 4) {

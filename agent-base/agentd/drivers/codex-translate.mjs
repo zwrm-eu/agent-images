@@ -61,13 +61,15 @@ export function toolNameFor(item) {
 }
 
 // toolInputFor renders the tool_use `input` — the arguments a reviewer sees in
-// an approval prompt, so it must carry what the call actually does.
+// an approval prompt, so it must carry what the call actually does. A changed
+// file's kind is an object on the wire ({type: 'add' | 'delete'} or {type:
+// 'update', move_path}); the transcript carries the word.
 export function toolInputFor(item) {
   switch (item?.type) {
     case 'commandExecution':
       return { command: item.command ?? '', cwd: item.cwd ?? '' }
     case 'fileChange':
-      return { changes: (item.changes || []).map((c) => ({ path: c?.path ?? '', kind: c?.kind ?? '' })) }
+      return { changes: (item.changes || []).map((c) => ({ path: c?.path ?? '', kind: c?.kind?.type ?? '' })) }
     case 'mcpToolCall':
     case 'dynamicToolCall':
       return item.arguments ?? {}
@@ -109,7 +111,7 @@ export function toolResultText(item) {
       return typeof code === 'number' && code !== 0 ? `${out}\n(exit code ${code})`.trim() : out
     }
     case 'fileChange':
-      return (item.changes || []).map((c) => `${c?.kind ?? 'update'} ${c?.path ?? ''}`).join('\n')
+      return (item.changes || []).map((c) => `${c?.kind?.type ?? 'update'} ${c?.path ?? ''}`).join('\n')
     case 'mcpToolCall':
       if (item.error) return String(item.error.message ?? '')
       return mcpContentText(item.result?.content)

@@ -9,6 +9,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { ChangedFileTracker } from '../changed-files.mjs'
 import {
   approvalPolicyFor,
   classifyCodexError,
@@ -74,7 +75,7 @@ test('toolInputFor surfaces what an approval reviewer needs to see', () => {
     { command: 'rm -rf /tmp/x', cwd: '/home/agent' },
   )
   assert.deepEqual(
-    toolInputFor({ type: 'fileChange', changes: [{ path: 'a.go', kind: 'update', diff: '...' }] }),
+    toolInputFor({ type: 'fileChange', changes: [{ path: 'a.go', kind: { type: 'update', move_path: null }, diff: '...' }] }),
     { changes: [{ path: 'a.go', kind: 'update' }] },
   )
   assert.deepEqual(toolInputFor({ type: 'mcpToolCall', arguments: { n: 1 } }), { n: 1 })
@@ -94,6 +95,21 @@ test('toolResultPayload pairs with the tool_use via tool_use_id', () => {
   })
   assert.equal(p.type, 'user')
   assert.deepEqual(p.message.content, [{ type: 'tool_result', tool_use_id: 'item_1', content: 'a.go\n' }])
+})
+
+test('a file change says what happened to each file', () => {
+  const changes = [
+    { path: 'a.go', kind: { type: 'add' }, diff: '' },
+    { path: 'b.go', kind: { type: 'delete' }, diff: '' },
+    { path: 'c.go', kind: { type: 'update', move_path: null }, diff: '' },
+  ]
+  const item = { type: 'fileChange', id: 'f1', status: 'completed', changes }
+  assert.equal(toolResultText(item), 'add a.go\ndelete b.go\nupdate c.go')
+  const tracker = new ChangedFileTracker()
+  tracker.observe('sdk.assistant', toolUsePayload(item, ''))
+  assert.deepEqual(tracker.observe('sdk.user', toolResultPayload(item)), [
+    { path: 'a.go', operation: 'created' }, { path: 'b.go', operation: 'deleted' }, { path: 'c.go', operation: 'modified' },
+  ])
 })
 
 test('a non-zero exit marks the tool_result as an error and keeps the code visible', () => {

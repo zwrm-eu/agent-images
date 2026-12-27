@@ -32,9 +32,9 @@ export const MCP_DIR = '/etc/zwrm/mcp.d'
 // one namespace and tool names stay valid on every harness.
 const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
 
-// Slugs the platform claims in every session: `zwrm` (session server) and
-// `platform` (run tools) — mcpgateway/naming.go reservedSlugs.
-const RESERVED = new Set(['zwrm', 'platform'])
+// Slugs the platform claims in sessions: `zwrm` (session server), `platform`
+// (run tools) and `device` (the person's own computer) — mcpgateway/naming.go reservedSlugs.
+const RESERVED = new Set(['zwrm', 'platform', 'device'])
 
 // loadImageMCPServers reads every manifest in dir and returns
 // { servers: {slug: {type:'stdio', command, args, env}}, escalate: [slug] }.
