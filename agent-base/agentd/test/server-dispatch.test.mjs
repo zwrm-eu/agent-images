@@ -26,6 +26,8 @@ import { SUPPORTED_PERMISSION_MODES as CODEX_MODES } from '../drivers/codex.mjs'
 import { inOrder } from './source-order.mjs'
 
 const SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs')
+const src = await readFile(SERVER, 'utf8')
+const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
 const CLAUDE_DRIVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'drivers', 'claude.mjs')
 
 // handlerBody returns the source of one top-level `async function <name>(`
@@ -86,8 +88,7 @@ test('the registry rejection reads exactly like the driver’s own', () => {
     "the codex harness supports permission modes 'default' and 'bypassPermissions', not 'plan'")
 })
 
-test('server.mjs reaches drivers only through the registry', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('server.mjs reaches drivers only through the registry', () => {
   for (const name of ['createPiDriver', 'createCodexDriver', 'createClaudeDriver']) {
     assert.ok(!src.includes(name),
       `server.mjs mentions ${name}; construct only via DRIVERS[harness].construct — ` +
@@ -95,9 +96,7 @@ test('server.mjs reaches drivers only through the registry', async () => {
   }
 })
 
-test('the /healthz caps derive their harness entries from the registry', async () => {
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
+test('the /healthz caps derive their harness entries from the registry', () => {
   assert.ok(capsLine, 'the /healthz caps array must exist')
   assert.match(capsLine, /\.\.\.HARNESS_CAPS/,
     'caps must spread HARNESS_CAPS; a hand-listed harness cap can drift from DRIVERS')
@@ -107,8 +106,7 @@ test('the /healthz caps derive their harness entries from the registry', async (
   }
 })
 
-test('command routes dispatch by driver capability, not a harness allowlist', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('command routes dispatch by driver capability, not a harness allowlist', () => {
   assert.match(src, /supportsCommandDriver\(s\.driver\)/,
     'command routes must ask the active driver whether it implements commands')
   assert.doesNotMatch(src, /s\.harness\s*!==\s*['"]claude['"]/,
@@ -124,7 +122,6 @@ test('claude sessions opt in to runtime Bypass mode changes', async () => {
 })
 
 test('session startup and callbacks use the credential broker', async () => {
-  const src = await readFile(SERVER, 'utf8')
   assert.match(src, /const active = await broker\.activate\(spec\)\n\s*s = await startSession\(HOSTED \? active : withImageServers\(active, /)
   // The pusher lives in its own module (#1631); the daemon hands it the broker,
   // and a pusher that stops for good ends its session (#1664) rather than
@@ -153,7 +150,7 @@ test('session startup and callbacks use the credential broker', async () => {
   assert.match(src, /'agent-identity'/)
 })
 
-test('the model-switch endpoint ships with its cap and applies only between turns (#1552)', async () => {
+test('the model-switch endpoint ships with its cap and applies only between turns (#1552)', () => {
   // Source-text pin (handleModel needs a booted daemon to exercise; the
   // per-driver setModel is covered by the codex/opencode driver tests): the
   // CP gates the switch on the 'model-switch' cap, so the cap and the route
@@ -161,8 +158,6 @@ test('the model-switch endpoint ships with its cap and applies only between turn
   // has no setModel) and refuse while a turn is live, since claude's
   // setModel is a turn-boundary call and codex/opencode read the spec when
   // they OPEN a turn.
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'model-switch'"), 'the model-switch cap must be advertised')
   assert.match(src, /action === 'model' && parts\.length === 4/, 'the model route must be dispatched')
   const handler = handlerBody(src, 'handleModel')
@@ -177,8 +172,6 @@ test('the compact endpoint ships with its cap, runs as a held control call, and 
   // handler dispatches by driver capability, refuses while a turn is live,
   // and records the event with an explicit null turn like the shell — a
   // compaction is not a turn and must never open one.
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'compact'"), 'the compact cap must be advertised')
   assert.match(src, /action === 'compact' && parts\.length === 4/, 'the compact route must be dispatched')
   const handler = handlerBody(src, 'handleCompact')
@@ -191,11 +184,10 @@ test('the compact endpoint ships with its cap, runs as a held control call, and 
   }
 })
 
-test('control routes share one between-turns gate and reservation; mode stays outside it (#1565)', async () => {
+test('control routes share one between-turns gate and reservation; mode stays outside it (#1565)', () => {
   // Source-text pin: the gate used to be three hand-rolled copies with three
   // error strings, and the reservation three hand-rolled set/clear pairs. A
   // route that gates itself by hand again is how the copies drifted.
-  const src = await readFile(SERVER, 'utf8')
   for (const [name, verb] of [
     ['handleCommand', 'invoking a command'],
     ['handleShell', 'running a shell command'],
@@ -226,7 +218,6 @@ test('an approval that answers no question is refused before the decision is rec
   // run on `p.kind === 'question'` BEFORE the pending entry is deleted and
   // the permission.decision event emitted, or the timeline would show
   // "allowed" for a question every driver then refuses.
-  const src = await readFile(SERVER, 'utf8')
   const handler = handlerBody(src, 'handlePermission')
   const guard = handler.indexOf("body.behavior === 'allow' && p.kind === 'question' && !answeredQuestions(p.input, body.updated_input?.answers)")
   const del = handler.indexOf('s.pending.delete(requestId)')
@@ -258,8 +249,6 @@ test('an approval that answers no question is refused before the decision is rec
 })
 
 test('image-declared MCP servers (#1676): advertised, and merged after broker activation', async () => {
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'image-mcp'"), 'the image-mcp cap must be advertised')
   // The broker refuses non-platform URLs, so the image's stdio servers must
   // join the spec AFTER activate, never before.
@@ -268,8 +257,6 @@ test('image-declared MCP servers (#1676): advertised, and merged after broker ac
 })
 
 test('desktop (#1680): advertised, routed, and the upgrade path is token-gated', async () => {
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.ok(capsLine.includes("'desktop'"), 'the desktop cap must be advertised')
   assert.ok(capsLine.includes("'speaker-attribution'"), 'the speaker-attribution cap must be advertised')
   const computer = await readFile(join(dirname(SERVER), 'computer.mjs'), 'utf8')
@@ -284,14 +271,11 @@ test('desktop (#1680): advertised, routed, and the upgrade path is token-gated',
   }
 })
 
-test('session-instructions (#1832): advertised, so the CP resumes a chat shared since its conversation began', async () => {
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
+test('session-instructions (#1832): advertised, so the CP resumes a chat shared since its conversation began', () => {
   assert.ok(capsLine.includes("'session-instructions'"), 'the session-instructions cap must be advertised')
 })
 
-test('a platform message sent again is dropped before it is queued, and the cap says so (#1910)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('a platform message sent again is dropped before it is queued, and the cap says so (#1910)', () => {
   const message = handlerBody(src, 'handleMessage')
   // A known id answers at once, before anything is prepared or queued.
   const drop = message.search(/if \(messageId && s\.messageIds\.has\(messageId\)\) return send\(res, 202, \{ queued: true, duplicate: true \}\)/)
@@ -321,15 +305,12 @@ test('claude never auto-approves a question, and keeps the tool for delegate run
 
 const PI_DRIVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'drivers', 'pi.mjs')
 
-test('task-waits (#1911): advertised next to the other caps', async () => {
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
+test('task-waits (#1911): advertised next to the other caps', () => {
   assert.ok(capsLine.includes("'task-waits'"), 'the task-waits cap must be advertised')
   assert.match(src, /\/\/ 'task-waits' \(#1911\)/, 'and explained like the others')
 })
 
-test('a member\'s message ends a task wait once it is taken; a platform message does not (#1911)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('a member\'s message ends a task wait once it is taken; a platform message does not (#1911)', () => {
   const message = handlerBody(src, 'handleMessage')
   const cancel = 'if (!platform) cancelPendingParks(s, NEW_MESSAGE, NEW_MESSAGE_CANCELS)'
   assert.ok(message.includes(cancel), 'handleMessage must cancel task parks for a member\'s message, guarded on the platform source')
@@ -341,8 +322,7 @@ test('a member\'s message ends a task wait once it is taken; a platform message 
   assert.match(src, /import \{[^}]*\bNEW_MESSAGE\b[^}]*\bNEW_MESSAGE_CANCELS\b[^}]*\} from '\.\/drivers\/run-tools\.mjs'/)
 })
 
-test('park cancellation passes bare reasons and leaves the wording to each park kind (#1911)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('park cancellation passes bare reasons and leaves the wording to each park kind (#1911)', () => {
   // The wording lives in run-tools' parkCancellation, whose tests pin the
   // sleep text byte for byte for exactly these reasons.
   assert.doesNotMatch(src, /sleep aborted|Sleep aborted/, 'server.mjs must not phrase a cancellation itself')
@@ -368,15 +348,12 @@ test('pi never asks a person to approve a platform tool, and builds them by the 
 // The swap needs a booted daemon; these pin the wiring the CP relies on.
 
 test("the set-up routes exist and the daemon advertises them as 'session-setup' (#2004)", async () => {
-  const src = await readFile(SERVER, 'utf8')
-  const capsLine = src.split('\n').find((l) => l.trimStart().startsWith('caps:'))
   assert.match(capsLine, /'session-setup'/)
   assert.match(src, /action === 'setup' && parts\.length === 4\) return await handleSetup\(req, res, s\)/)
   assert.match(src, /action === 'setup' && parts\.length === 5 && parts\[4\] === 'apply'\) return await handleSetupApply\(req, res, s\)/)
 })
 
-test('a message during a set-up change is held, never handed to the old harness (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('a message during a set-up change is held, never handed to the old harness (#2004)', () => {
   const message = handlerBody(src, 'handleMessage')
   const held = message.indexOf('if (inputHeld(s)) return holdMessage(res, s, input)')
   assert.ok(held !== -1, 'handleMessage must hold input while a set-up is pending or swapping')
@@ -384,8 +361,7 @@ test('a message during a set-up change is held, never handed to the old harness 
   assert.ok(held < message.indexOf('s.driver.queueMessage('), 'before the driver sees it')
 })
 
-test('commands, the shell, model switches and compactions refuse during a set-up change (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('commands, the shell, model switches and compactions refuse during a set-up change (#2004)', () => {
   for (const name of ['handleCommand', 'handleShell', 'handleModel', 'handleCompact']) {
     const body = handlerBody(src, name)
     const refuse = body.indexOf('refuseWhileSwitching(s)')
@@ -394,7 +370,6 @@ test('commands, the shell, model switches and compactions refuse during a set-up
 })
 
 test('a swap resumes the conversation in the same session and announces itself (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
   const swap = handlerBody(src, 'applySetup')
   assert.match(swap, /await retireDriver\(s, retireGrace\(background\)\)/)
   assert.match(swap, /return await abandonDaemon\(s, setup\)/, 'an old harness not confirmed gone never gets a successor')
@@ -418,7 +393,6 @@ test('every driver can retire quietly (#2004)', async () => {
 })
 
 test('every wait in a retire is bounded, and one that fails exits the daemon (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
   const retire = handlerBody(src, 'retireDriver')
   assert.doesNotMatch(retire, /await d\.(shutdownStop|forceStop)\(\)/, 'the stop must be bounded too')
   assert.equal(retire.split('settledWithin(').length, 4, 'grace, the stop, and the wait after it')
@@ -426,8 +400,7 @@ test('every wait in a retire is bounded, and one that fails exits the daemon (#2
   inOrder(abandon, ["'session.error'", 's.pusher.drain(', 'process.exit(1)'], 'the error reaches the CP before the daemon exits')
 })
 
-test('a mode change waits while the chat\'s sharing changes (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('a mode change waits while the chat\'s sharing changes (#2004)', () => {
   const mode = handlerBody(src, 'handleMode')
   const refuse = mode.indexOf('if (inputHeld(s)) throw switchingConflict(s)')
   assert.ok(refuse !== -1 && refuse < mode.indexOf('s.driver.setPermissionMode('))
@@ -435,8 +408,7 @@ test('a mode change waits while the chat\'s sharing changes (#2004)', async () =
   assert.match(mode, /s\.spec\.permission_mode = body\.mode/, 'the swap copies the live mode')
 })
 
-test('only the member a turn was set up for explains a refusal while a set-up waits (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('only the member a turn was set up for explains a refusal while a set-up waits (#2004)', () => {
   const permission = handlerBody(src, 'handlePermission')
   assert.match(permission, /if \(s\.answersFrom && cleanAuthor\(body\.decided_by\)\?\.id !== s\.answersFrom\) delete body\.message/)
   const setup = handlerBody(src, 'handleSetup')
@@ -444,8 +416,7 @@ test('only the member a turn was set up for explains a refusal while a set-up wa
   assert.ok(setup.indexOf('s.answersFrom =') < setup.indexOf('s.setup = setup'), 'judged before the new set-up counts as held input')
 })
 
-test('a set-up never applies without the control plane, and a stale one ends the session (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('a set-up never applies without the control plane, and a stale one ends the session (#2004)', () => {
   const maybe = src.slice(src.indexOf('\nfunction maybeApplySetup('), src.indexOf('\nasync function applySetup('))
   const expired = maybe.indexOf('if (setupExpired(setup)) {')
   assert.ok(expired !== -1 && maybe.indexOf('return endSession(s)') > expired)
@@ -453,8 +424,7 @@ test('a set-up never applies without the control plane, and a stale one ends the
   assert.doesNotMatch(src, /setupStartingSession|s\.state === 'starting'\) \{\n\s*setupStarting/, 'a seeding session takes a set-up like a live one')
 })
 
-test('replayed held input is marked held, and dropped input forgotten (#2004, #1837)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('replayed held input is marked held, and dropped input forgotten (#2004, #1837)', () => {
   const replay = src.slice(src.indexOf('\nfunction replayHeld('), src.indexOf('\nfunction failSetup('))
   assert.match(replay, /emitUserMessage\(s, heldMessage\(item\.visible\)\)/)
   assert.match(replay, /forgetHeld\(s, items\.slice\(i\)\)/)
@@ -464,8 +434,7 @@ test('replayed held input is marked held, and dropped input forgotten (#2004, #1
   }
 })
 
-test("a chat taken back keeps refusing everyone else's messages for the rest of its session (#2004)", async () => {
-  const src = await readFile(SERVER, 'utf8')
+test("a chat taken back keeps refusing everyone else's messages for the rest of its session (#2004)", () => {
   const message = handlerBody(src, 'handleMessage')
   const filter = message.indexOf('if (!keepsInput(s.authorFilter, input)) return send(res, 409, { error: UNDELIVERED_MESSAGE')
   assert.ok(filter !== -1, 'handleMessage must refuse other authors once a set-up named keep_held_from')
@@ -477,8 +446,7 @@ test("a chat taken back keeps refusing everyone else's messages for the rest of 
   assert.doesNotMatch(swap, /authorFilter/, 'applying the set-up never lifts it')
 })
 
-test('while a sharing change is in flight only its owner allows what the old turn asks (#2004)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('while a sharing change is in flight only its owner allows what the old turn asks (#2004)', () => {
   const perm = handlerBody(src, 'handlePermission')
   const gate = perm.indexOf('if (!mayDecide(s.answersFrom, body.behavior, cleanAuthor(body.decided_by))) {')
   assert.ok(gate !== -1 && gate < perm.indexOf('s.pending.delete(requestId)'), 'refused before the request is consumed')
@@ -487,8 +455,7 @@ test('while a sharing change is in flight only its owner allows what the old tur
   assert.match(handlerBody(src, 'applySetup'), /s\.answersFrom = ''/, 'cleared once the swap completes')
 })
 
-test('a rule saved while a chat is live reaches it like a mode change (#2135)', async () => {
-  const src = await readFile(SERVER, 'utf8')
+test('a rule saved while a chat is live reaches it like a mode change (#2135)', () => {
   const handler = handlerBody(src, 'handleAskTools')
   assert.match(handler, /s\.spec\.escalate_servers = body\.tools/)
   assert.match(handler, /askToolsChanged/)
@@ -497,15 +464,14 @@ test('a rule saved while a chat is live reaches it like a mode change (#2135)', 
 })
 
 test('a command aimed at node processes does not match the daemon', async () => {
-  const src = await readFile(SERVER, 'utf8')
   assert.match(src, /^process\.title = 'zwrm-agentd'$/m)
   // The front, which the launcher starts, no less than a session's process.
   assert.match(await readFile(join(dirname(SERVER), 'front.mjs'), 'utf8'), /^\s*process\.title = 'zwrm-agentd'$/m)
   assert.match(await readFile(join(dirname(SERVER), 'zwrm-agentd'), 'utf8'), /^exec node \/opt\/zwrm-agentd\/front\.mjs "\$@"$/m)
 })
 
-test('a message held for a new set-up goes without what is said at the start of a conversation (#2785)', async () => {
-  const message = handlerBody(await readFile(SERVER, 'utf8'), 'handleMessage')
+test('a message held for a new set-up goes without what is said at the start of a conversation (#2785)', () => {
+  const message = handlerBody(src, 'handleMessage')
   const start = message.indexOf("const start = inputHeld(s) ? '' : body.start")
   assert.ok(start > 0 && start < message.indexOf('prepareMessage('))
 })

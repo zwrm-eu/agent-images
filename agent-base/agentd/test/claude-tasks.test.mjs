@@ -116,6 +116,7 @@ test('TTL expires leaked entries at read time', () => {
   const ledger = createTaskLedger()
   applyTaskMessage(ledger, started('leaked'), 0)
   applyTaskMessage(ledger, started('fresh'), BACKGROUND_TASK_TTL_MS)
+  assert.equal(ledger.level, false, 'edges alone keep the 2 h TTL (#1712)')
   assert.equal(countBackgroundTasks(ledger, BACKGROUND_TASK_TTL_MS), 1)
   assert.equal(countBackgroundTasks(ledger, BACKGROUND_TASK_TTL_MS - 1), 2)
   // Expiry is a read-time view, not a mutation — a late settle still lands.
@@ -228,12 +229,7 @@ test('settle edges remove level entries, in either order against the level (#171
   assert.equal(applyTaskMessage(ledger, notification('b')), true)
   assert.equal(applyTaskMessage(ledger, level('a')), false)
   assert.equal(countBackgroundTasks(ledger), 1)
-})
-
-test('a lost final level is covered by the settle edges (#1712)', () => {
-  const ledger = createTaskLedger()
-  applyTaskMessage(ledger, level('a'))
-  // The level emptying the set never arrives.
+  // The level emptying the set may never arrive.
   applyTaskMessage(ledger, notification('a'))
   assert.equal(countBackgroundTasks(ledger), 0)
 })
@@ -277,13 +273,6 @@ test('each level restarts the clock of every task it lists (#1712)', () => {
   applyTaskMessage(ledger, level('a'), 0)
   applyTaskMessage(ledger, level('a', 'b'), 10 * HOUR)
   assert.equal(countBackgroundTasks(ledger, 25 * HOUR + 1000), 2)
-})
-
-test('an edge-only CLI keeps the 2 h TTL (#1712)', () => {
-  const ledger = createTaskLedger()
-  applyTaskMessage(ledger, started('t1'), 0)
-  assert.equal(ledger.level, false)
-  assert.equal(countBackgroundTasks(ledger, BACKGROUND_TASK_TTL_MS), 0)
 })
 
 test('clearTaskLedger empties the ledger', () => {

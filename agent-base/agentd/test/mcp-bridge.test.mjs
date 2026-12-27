@@ -73,7 +73,9 @@ test('bridged tool round-trips through a real MCP client/server pair', async () 
 import { createServer } from 'node:http'
 import { buildBridgedTools, isConnectionError } from '../drivers/mcp-bridge.mjs'
 
-function statelessMCPServer(requests) {
+const PING = { name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} } }
+
+function statelessMCPServer(requests = [], { tools = [PING], instructions } = {}) {
   return createServer((req, res) => {
     requests.push({ method: req.method, auth: req.headers.authorization || '', ua: req.headers['user-agent'] || '' })
     if (req.method !== 'POST') {
@@ -91,9 +93,9 @@ function statelessMCPServer(requests) {
       }
       const result =
         msg.method === 'initialize'
-          ? { protocolVersion: msg.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' } }
+          ? { protocolVersion: msg.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' }, ...(instructions ? { instructions } : {}) }
           : msg.method === 'tools/list'
-            ? { tools: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} } }] }
+            ? { tools }
             : { content: [{ type: 'text', text: 'pong' }] }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
@@ -144,7 +146,7 @@ test('bearer rides every request; dead servers degrade; abort rejects fast', asy
 
 test('the platform alone hears which call of the model a request makes (#2823)', async () => {
   const seen = { zwrm: [], other: [] }
-  const servers = Object.values(seen).map(statelessMCPServer)
+  const servers = Object.values(seen).map((requests) => statelessMCPServer(requests))
   await Promise.all(servers.map((s) => new Promise((r) => s.listen(0, '127.0.0.1', r))))
   const [zwrm, other] = servers.map((s) => ({ type: 'http', url: `http://127.0.0.1:${s.address().port}/mcp` }))
   const bridge = await buildBridgedTools({ zwrm, other }, () => {})
@@ -292,32 +294,9 @@ test('deferredToolsSection names the deferred servers and the tools of small one
   assert.match(many.split('\n').at(-1), /^- … \d+ more; find their tools with tool_search$/)
 })
 
-function toolsMCPServer(tools, instructions) {
-  return createServer((req, res) => {
-    if (req.method !== 'POST') {
-      res.writeHead(405, { allow: 'POST' })
-      return res.end()
-    }
-    let body = ''
-    req.on('data', (c) => { body += c })
-    req.on('end', () => {
-      const msg = JSON.parse(body)
-      if (msg.id === undefined) {
-        res.writeHead(202)
-        return res.end()
-      }
-      const result = msg.method === 'initialize'
-        ? { protocolVersion: msg.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' }, ...(instructions ? { instructions } : {}) }
-        : { tools }
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
-    })
-  })
-}
-
 test('buildBridgedTools defers a server past the budget and reports it', async () => {
-  const big = toolsMCPServer(Array.from({ length: 50 }, (_, i) => toolOfSize(`op${i}`, 2000)), 'Microsoft 365 tools.')
-  const small = toolsMCPServer([toolOfSize('ping', 10)])
+  const big = statelessMCPServer([], { tools: Array.from({ length: 50 }, (_, i) => toolOfSize(`op${i}`, 2000)), instructions: 'Microsoft 365 tools.' })
+  const small = statelessMCPServer([], { tools: [toolOfSize('ping', 10)] })
   for (const s of [big, small]) await new Promise((r) => s.listen(0, '127.0.0.1', r))
   const logs = []
   const bridge = await buildBridgedTools({

@@ -50,6 +50,11 @@ const reader = (body) => () => {
   return body
 }
 
+// The regression this module exists for (#1149): a second vendor's model must
+// NOT come back as another provider. Pinning 'nebius' sent glm-5.2 to the
+// Nebius endpoint, which answers a bodyless 404 — the session ended
+// stop_reason=error with zero tokens and an empty result, and nothing named the
+// cause.
 test('resolves a model to the provider that actually serves it', () => {
   assert.equal(providerForModel('/a', 'z-ai/glm-5.2', reader(CATALOG)), 'lyceum')
   assert.equal(providerForModel('/a', 'moonshotai/kimi-k2.7-code', reader(CATALOG)), 'lyceum')
@@ -57,17 +62,6 @@ test('resolves a model to the provider that actually serves it', () => {
   assert.equal(providerForModel('/a', 'openai/gpt-oss-120b', reader(CATALOG)), 'nebius')
   assert.equal(providerForModel('/a', 'openai/gpt-5.6-luna', reader(CATALOG)), 'zwrm-openai')
   assert.equal(providerForModel('/a', 'zwrm/auto', reader(CATALOG)), 'zwrm')
-})
-
-// The regression this module exists for (#1149): a second vendor's model must
-// NOT come back as the first provider. Pinning 'nebius' sent glm-5.2 to the
-// Nebius endpoint, which answers a bodyless 404 — the session ended
-// stop_reason=error with zero tokens and an empty result, and nothing named the
-// cause.
-test('a second-vendor model never resolves to the first provider', () => {
-  const p = providerForModel('/a', 'z-ai/glm-5.2', reader(CATALOG))
-  assert.notEqual(p, 'nebius')
-  assert.equal(p, 'lyceum')
 })
 
 // null means "caller keeps its fallback", never a wrong guess.

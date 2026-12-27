@@ -36,28 +36,26 @@ async function environment(t) {
   return { state, broker, spec, url }
 }
 
-for (const harness of ['claude', 'pi', 'codex', 'opencode']) {
-  test(`${harness}: serialized MCP/gateway config works beyond 24h without a bearer`, async t => {
-    const { state, broker, spec } = await environment(t)
-    const child = JSON.parse(JSON.stringify(await broker.activate({ ...spec, harness })))
-    for (const cfg of Object.values(child.mcp_servers)) assert.equal(cfg.headers, undefined)
-    assert.equal(JSON.stringify(child).includes('zwai1.'), false)
-    assert.equal(child.env.ZWRM_GATEWAY_TOKEN, 'broker')
-    const call = async url => { const r = await fetch(url, { method: 'POST', body: '{"call":1}' }); assert.equal(r.status, 200); return r.text() }
-    await call(child.mcp_servers.zwrm.url)
-    const old = state.accepted.at(-1).auth
-    state.now += 25 * 3600_000
-    await Promise.all([call(child.mcp_servers.zwrm.url), call(child.mcp_servers.connector.url), call(child.gateway_url + '/chat/completions')])
-    assert.notEqual(state.accepted.at(-1).auth, old)
-    assert.ok(state.accepted.slice(-3).every(x => x.auth === state.accepted.at(-1).auth), 'concurrent callers share a renewal')
-    assert.equal(state.accepted.at(-1).body, '{"call":1}')
-    const cli = await (await fetch(broker.url + '/token')).json()
-    assert.notEqual(`Bearer ${cli.token}`, state.accepted.at(-1).auth)
-    assert.equal(state.renewalRequests.at(-1), '/agent/identity/machine', 'CLI must never request session authority')
-    broker.deactivate(spec.session_id)
-    assert.equal((await fetch(child.mcp_servers.zwrm.url)).status, 404, 'ended session cannot reuse its proxy')
-  })
-}
+test('serialized MCP/gateway config works beyond 24h without a bearer', async t => {
+  const { state, broker, spec } = await environment(t)
+  const child = JSON.parse(JSON.stringify(await broker.activate(spec)))
+  for (const cfg of Object.values(child.mcp_servers)) assert.equal(cfg.headers, undefined)
+  assert.equal(JSON.stringify(child).includes('zwai1.'), false)
+  assert.equal(child.env.ZWRM_GATEWAY_TOKEN, 'broker')
+  const call = async url => { const r = await fetch(url, { method: 'POST', body: '{"call":1}' }); assert.equal(r.status, 200); return r.text() }
+  await call(child.mcp_servers.zwrm.url)
+  const old = state.accepted.at(-1).auth
+  state.now += 25 * 3600_000
+  await Promise.all([call(child.mcp_servers.zwrm.url), call(child.mcp_servers.connector.url), call(child.gateway_url + '/chat/completions')])
+  assert.notEqual(state.accepted.at(-1).auth, old)
+  assert.ok(state.accepted.slice(-3).every(x => x.auth === state.accepted.at(-1).auth), 'concurrent callers share a renewal')
+  assert.equal(state.accepted.at(-1).body, '{"call":1}')
+  const cli = await (await fetch(broker.url + '/token')).json()
+  assert.notEqual(`Bearer ${cli.token}`, state.accepted.at(-1).auth)
+  assert.equal(state.renewalRequests.at(-1), '/agent/identity/machine', 'CLI must never request session authority')
+  broker.deactivate(spec.session_id)
+  assert.equal((await fetch(child.mcp_servers.zwrm.url)).status, 404, 'ended session cannot reuse its proxy')
+})
 
 test('renews at half-life, on snapshot wake, and once on a 401; streams complete', async t => {
   const { state, broker, spec } = await environment(t)

@@ -346,23 +346,32 @@ test('the OpenAI key is materialized as auth.json, not left in the environment',
   await ctx.driver.shutdownStop()
 })
 
+// withoutOpenAICredentials runs fn with no OpenAI login in the environment.
+async function withoutOpenAICredentials(fn) {
+  const { OPENAI_API_KEY, OPENAI_CODEX_AUTH } = process.env
+  delete process.env.OPENAI_API_KEY
+  delete process.env.OPENAI_CODEX_AUTH
+  try {
+    await fn()
+  } finally {
+    if (OPENAI_API_KEY !== undefined) process.env.OPENAI_API_KEY = OPENAI_API_KEY
+    if (OPENAI_CODEX_AUTH !== undefined) process.env.OPENAI_CODEX_AUTH = OPENAI_CODEX_AUTH
+  }
+}
+
 test('no OpenAI key leaves an existing login untouched', async () => {
   // An agent on a ChatGPT subscription logs in interactively; overwriting its
   // auth.json with an apikey record would sign it out.
   const codexHome = mkdtempSync(join(tmpdir(), 'codexhome-'))
   writeFileSync(join(codexHome, 'auth.json'), '{"auth_mode":"chatgpt","tokens":{"id_token":"pre-existing"}}')
-  const prev = process.env.OPENAI_API_KEY
-  delete process.env.OPENAI_API_KEY
-  try {
+  await withoutOpenAICredentials(async () => {
     const ctx = await build(newHarness({
       spec: { env: { FAKE_CODEX_SCENARIO: 'simple', CODEX_HOME: codexHome, OPENAI_API_KEY: '' } },
     }))
     const got = JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8'))
     assert.equal(got.auth_mode, 'chatgpt', 'an interactive login must survive')
     await ctx.driver.shutdownStop()
-  } finally {
-    if (prev !== undefined) process.env.OPENAI_API_KEY = prev
-  }
+  })
 })
 
 test('a subscription secret is written verbatim as the codex login', async () => {
@@ -470,19 +479,12 @@ test('an interactive login that supersedes ours is never revoked', async () => {
   writeFileSync(join(codexHome, 'auth.json'),
     JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'theirs' } }))
 
-  const prevKey = process.env.OPENAI_API_KEY
-  const prevTok = process.env.OPENAI_CODEX_AUTH
-  delete process.env.OPENAI_API_KEY
-  delete process.env.OPENAI_CODEX_AUTH
-  try {
+  await withoutOpenAICredentials(async () => {
     const ctx = await build(newHarness({ spec: { env: { CODEX_HOME: codexHome, OPENAI_API_KEY: '' } } }))
     const got = JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8'))
     assert.equal(got.tokens.access_token, 'theirs', "the user's own login must survive revocation")
     await ctx.driver.shutdownStop()
-  } finally {
-    if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey
-    if (prevTok !== undefined) process.env.OPENAI_CODEX_AUTH = prevTok
-  }
+  })
 })
 
 test('a revoked credential removes the login the platform wrote', async () => {
@@ -500,11 +502,7 @@ test('a revoked credential removes the login the platform wrote', async () => {
   await first.driver.shutdownStop()
   assert.ok(existsSync(join(codexHome, 'auth.json')), 'the first session writes the login')
 
-  const prevKey = process.env.OPENAI_API_KEY
-  const prevTok = process.env.OPENAI_CODEX_AUTH
-  delete process.env.OPENAI_API_KEY
-  delete process.env.OPENAI_CODEX_AUTH
-  try {
+  await withoutOpenAICredentials(async () => {
     // Revoked and nothing else to log in with: the login we wrote is
     // removed, and the session is refused with the fix rather than started
     // into a 401 (#1703).
@@ -512,10 +510,7 @@ test('a revoked credential removes the login the platform wrote', async () => {
       (err) => err.status === 400 && /No OpenAI credential/.test(err.message))
     assert.equal(existsSync(join(codexHome, 'auth.json')), false,
       'a revoked credential must remove the login the platform wrote')
-  } finally {
-    if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey
-    if (prevTok !== undefined) process.env.OPENAI_CODEX_AUTH = prevTok
-  }
+  })
 })
 
 test('a hand-made login the platform never wrote is left alone', async () => {
@@ -525,35 +520,21 @@ test('a hand-made login the platform never wrote is left alone', async () => {
   const codexHome = mkdtempSync(join(tmpdir(), 'codexhome-'))
   writeFileSync(join(codexHome, 'auth.json'),
     JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-theirs' }))
-  const prevKey = process.env.OPENAI_API_KEY
-  const prevTok = process.env.OPENAI_CODEX_AUTH
-  delete process.env.OPENAI_API_KEY
-  delete process.env.OPENAI_CODEX_AUTH
-  try {
+  await withoutOpenAICredentials(async () => {
     const ctx = await build(newHarness({ spec: { env: { CODEX_HOME: codexHome, OPENAI_API_KEY: '' } } }))
     assert.ok(existsSync(join(codexHome, 'auth.json')), "a login we did not write must survive")
     await ctx.driver.shutdownStop()
-  } finally {
-    if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey
-    if (prevTok !== undefined) process.env.OPENAI_CODEX_AUTH = prevTok
-  }
+  })
 })
 
 test('no credential and no login refuses the session with the fix (#1703)', async () => {
   // Without any login every turn is a 401 that codex reports only as an
   // opaque systemError; the driver must say what is missing instead.
   const codexHome = mkdtempSync(join(tmpdir(), 'codexhome-'))
-  const prevKey = process.env.OPENAI_API_KEY
-  const prevTok = process.env.OPENAI_CODEX_AUTH
-  delete process.env.OPENAI_API_KEY
-  delete process.env.OPENAI_CODEX_AUTH
-  try {
+  await withoutOpenAICredentials(async () => {
     await assert.rejects(build(newHarness({ spec: { env: { CODEX_HOME: codexHome, OPENAI_API_KEY: '' } } })),
       (err) => err.status === 400 && /OPENAI_API_KEY/.test(err.message) && /OPENAI_CODEX_AUTH/.test(err.message))
-  } finally {
-    if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey
-    if (prevTok !== undefined) process.env.OPENAI_CODEX_AUTH = prevTok
-  }
+  })
 })
 
 test('a system error is reported with the reason its turn failed for', async () => {
@@ -589,17 +570,10 @@ test('a set credential whose login cannot be written is reported as such, not as
 test('a keyring-stored login (no auth.json) is not refused', async () => {
   const codexHome = mkdtempSync(join(tmpdir(), 'codexhome-'))
   writeFileSync(join(codexHome, 'config.toml'), 'cli_auth_credentials_store = "keyring"\n')
-  const prevKey = process.env.OPENAI_API_KEY
-  const prevTok = process.env.OPENAI_CODEX_AUTH
-  delete process.env.OPENAI_API_KEY
-  delete process.env.OPENAI_CODEX_AUTH
-  try {
+  await withoutOpenAICredentials(async () => {
     const ctx = await build(newHarness({ spec: { env: { FAKE_CODEX_SCENARIO: 'simple', CODEX_HOME: codexHome, OPENAI_API_KEY: '' } } }))
     await ctx.driver.shutdownStop()
-  } finally {
-    if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey
-    if (prevTok !== undefined) process.env.OPENAI_CODEX_AUTH = prevTok
-  }
+  })
 })
 
 test('a dynamic tool call is executed by the daemon and answered', async () => {
@@ -835,6 +809,8 @@ test('willRetry means codex is retrying — not that the turn produced a result'
 })
 
 test('a resumed thread reuses the handle and reports it back', async () => {
+  // There is no record of this thread, which is not evidence of a change:
+  // discarding it would lose the conversation silently.
   const ctx = await build(newHarness({ spec: { resume_sdk_session_id: 'thread-abc' } }))
   const resumed = sentCalls(ctx.tracePath, 'thread/resume')
   assert.equal(resumed.length, 1, 'resume must not fall back to starting a fresh thread')
@@ -1064,15 +1040,6 @@ test('chat and runs on one workspace resume the same thread', async () => {
   assert.equal(sentCalls(chatCtx.tracePath, 'thread/resume').length, 1,
     'a chat must resume the thread a run created on the same workspace')
   await chatCtx.driver.shutdownStop()
-})
-
-test('an unknown thread is resumed rather than discarded', async () => {
-  // A record we do not have is not evidence of a change. Resuming risks a
-  // stale toolset, which is visible and recoverable; discarding destroys
-  // conversation context silently and permanently.
-  const ctx = await build(newHarness({ spec: { resume_sdk_session_id: 'thread-abc' } }))
-  assert.equal(sentCalls(ctx.tracePath, 'thread/resume').length, 1)
-  await ctx.driver.shutdownStop()
 })
 
 test('an unattended session declares the platform run tools', async () => {

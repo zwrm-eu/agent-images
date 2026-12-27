@@ -416,7 +416,6 @@ test('an init while an interrupt drains opens no turn', async () => {
 })
 
 test('sessions get the todo-tool and background-shell defaults; the VM env and the spec override them (#1698, #1702)', () => {
-  process.env.ZWRM_CLAUDE_BIN = process.execPath
   // Hermetic: a host (or an agentd session running this suite) may export
   // these already.
   const keys = Object.keys(CLAUDE_SESSION_ENV)
@@ -424,11 +423,7 @@ test('sessions get the todo-tool and background-shell defaults; the VM env and t
   for (const k of keys) delete process.env[k]
   process.env.BASH_MAX_TIMEOUT_MS = '3600000'
   try {
-    const fake = fakeQuery()
-    const { s, h } = newHarness()
-    const spec = { interactive: true, cwd: process.cwd(), env: { CLAUDE_CODE_ENABLE_TASKS: '1' } }
-    s.driver = createClaudeDriver(s, spec, h, { startQuery: fake.startQuery, drainGraceMs: GRACE_MS })
-    s.driver.start()
+    const { fake } = build({ env: { CLAUDE_CODE_ENABLE_TASKS: '1' } })
     const env = fake.options.env
     assert.equal(env.CLAUDE_CODE_ENABLE_TODO_TOOLS, '1')
     assert.equal(env.CLAUDE_CODE_ENABLE_TASKS, '1', 'the session spec wins')
@@ -449,16 +444,9 @@ test('sessions get the todo-tool and background-shell defaults; the VM env and t
 })
 
 test('the first init without TodoWrite is logged once (#1698)', async () => {
-  process.env.ZWRM_CLAUDE_BIN = process.execPath
-  const fake = fakeQuery()
-  const { s, h, events } = newHarness()
+  const { h, fake, events } = build()
   const logs = []
   h.log = (...args) => logs.push(args.join(' '))
-  s.driver = createClaudeDriver(s, { interactive: true, cwd: process.cwd() }, h, {
-    startQuery: fake.startQuery,
-    drainGraceMs: GRACE_MS,
-  })
-  s.driver.start()
   const bare = { type: 'system', subtype: 'init', session_id: 'sdk-1', claude_code_version: '9.9.9', tools: ['Bash', 'TaskCreate'] }
   fake.send(bare)
   fake.send({ ...bare })
@@ -470,16 +458,9 @@ test('the first init without TodoWrite is logged once (#1698)', async () => {
 })
 
 test('an init that offers TodoWrite logs nothing about it (#1698)', async () => {
-  process.env.ZWRM_CLAUDE_BIN = process.execPath
-  const fake = fakeQuery()
-  const { s, h, events } = newHarness()
+  const { h, fake, events } = build()
   const logs = []
   h.log = (...args) => logs.push(args.join(' '))
-  s.driver = createClaudeDriver(s, { interactive: true, cwd: process.cwd() }, h, {
-    startQuery: fake.startQuery,
-    drainGraceMs: GRACE_MS,
-  })
-  s.driver.start()
   fake.send({ type: 'system', subtype: 'init', session_id: 'sdk-1', tools: ['Bash', 'TodoWrite'] })
   await until(events, (ev) => ev.some(isInit), 'the init')
   assert.equal(logs.filter((l) => l.includes('TodoWrite')).length, 0)
@@ -487,15 +468,8 @@ test('an init that offers TodoWrite logs nothing about it (#1698)', async () => 
 })
 
 test('every session, a resume included, runs on its own append, never a recorded one (#1832)', () => {
-  process.env.ZWRM_CLAUDE_BIN = process.execPath
-  for (const spec of [
-    { interactive: true, cwd: process.cwd(), append_system_prompt: 'shared chat set-up', resume_sdk_session_id: 'sdk-alice' },
-    { interactive: true, cwd: process.cwd() },
-  ]) {
-    const fake = fakeQuery()
-    const { s, h } = newHarness()
-    s.driver = createClaudeDriver(s, spec, h, { startQuery: fake.startQuery, drainGraceMs: GRACE_MS })
-    s.driver.start()
+  for (const spec of [{ append_system_prompt: 'shared chat set-up', resume_sdk_session_id: 'sdk-alice' }, {}]) {
+    const { fake } = build(spec)
     assert.equal(fake.options.systemPrompt.snapshot, false)
     assert.equal(fake.options.systemPrompt.append, spec.append_system_prompt)
     fake.end()

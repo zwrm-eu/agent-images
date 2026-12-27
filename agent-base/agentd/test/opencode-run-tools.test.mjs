@@ -56,69 +56,22 @@ test('the image bakes wait_for_task alone into the chat tasks root, with the plu
   assert.equal(new Set(pins.map((m) => m[2])).size, 1, 'one plugin version for both roots')
 })
 
-test('wait_for_task parks a task park and returns the resolution or the still-running text', async () => {
-  const s = { ending: false, spec: { interactive: true, task_waits: true } }
-  const parks = []
-  const r = await handlePlatformTool(s, deps(parks), 'wait_for_task', { id: 'task_abc', timeout_seconds: 60 })
-  assert.equal(r.status, 200)
-  assert.match(r.body.text, /^Stopped waiting after 60s: the task is still running\./)
-  assert.equal(parks.length, 1)
-  assert.equal(parks[0].kind, 'task')
-  assert.deepEqual(parks[0].payload, { task_id: 'task_abc', seconds: 60 })
-
-  const told = await handlePlatformTool(s, deps([], 21600, 'Task task_abc finished: done.'), 'wait_for_task', { id: 'task_abc' })
-  assert.deepEqual(told, { status: 200, body: { text: 'Task task_abc finished: done.' } })
-
-  for (const bad of [{}, { id: 'abc' }, { id: 'task_abc', timeout_seconds: 0 }, { id: 'task_abc', timeout_seconds: '60' }, { id: 'task_abc', timeout_seconds: 21601 }]) {
-    assert.equal((await handlePlatformTool(s, deps([]), 'wait_for_task', bad)).status, 400, JSON.stringify(bad))
+// What each tool accepts, parks and answers is run-tools.test.mjs's.
+test('a call answers 200 with its text, bad input 400, an ending session 409, an unknown tool 404', async () => {
+  const spec = { interactive: false, task_waits: true }
+  const call = (name, args, ending = false) => handlePlatformTool({ ending, spec }, deps([], 21600, 'told'), name, args)
+  for (const [name, good, bad] of [
+    ['sleep', { seconds: 5 }, { seconds: 0 }],
+    ['sleep_until', { timestamp: '2020-01-01T00:00:00Z' }, { timestamp: 'nope' }],
+    ['wait_for_task', { id: 'task_abc' }, { id: 'abc' }],
+  ]) {
+    const r = await call(name, good)
+    assert.equal(r.status, 200, name)
+    assert.equal(typeof r.body.text, 'string', name)
+    assert.equal((await call(name, bad)).status, 400, name)
+    assert.equal((await call(name, good, true)).status, 409, name)
   }
-  assert.equal((await handlePlatformTool({ ...s, ending: true }, deps([]), 'wait_for_task', { id: 'task_abc' })).status, 409)
-})
-
-test('the endpoint serves only the tools the session spec gives it', async () => {
-  const run = { interactive: false }
-  const chatTasks = { interactive: true, task_waits: true }
-  assert.equal((await handlePlatformTool({ ending: false, spec: run }, deps([]), 'wait_for_task', { id: 'task_abc' })).status, 404)
-  assert.equal((await handlePlatformTool({ ending: false, spec: chatTasks }, deps([]), 'sleep', { seconds: 5 })).status, 404)
-  assert.equal((await handlePlatformTool({ ending: false, spec: { interactive: true } }, deps([]), 'wait_for_task', { id: 'task_abc' })).status, 404)
-  assert.equal((await handlePlatformTool({ ending: false, spec: { ...run, task_waits: true } }, deps([]), 'wait_for_task', { id: 'task_abc' })).status, 200)
-})
-
-test('sleep validates, parks with a deadline, and returns the wake text', async () => {
-  const parks = []
-  const r = await handlePlatformTool({ ending: false }, deps(parks), 'sleep', { seconds: 30 })
-  assert.equal(r.status, 200)
-  assert.match(r.body.text, /Woke up: slept 30s/)
-  assert.equal(parks.length, 1)
-  assert.equal(parks[0].kind, 'timer')
-  assert.deepEqual(parks[0].payload, { seconds: 30 })
-
-  for (const bad of [{}, { seconds: 0 }, { seconds: 1.5 }, { seconds: 21601 }, { seconds: 'x' }]) {
-    const e = await handlePlatformTool({ ending: false }, deps([]), 'sleep', bad)
-    assert.equal(e.status, 400, JSON.stringify(bad))
-  }
-})
-
-test('sleep_until validates the timestamp and the 6h cap; the past is a no-op', async () => {
-  const parks = []
-  const soon = new Date(Date.now() + 60_000).toISOString()
-  const r = await handlePlatformTool({ ending: false }, deps(parks), 'sleep_until', { timestamp: soon })
-  assert.equal(r.status, 200)
-  assert.match(r.body.text, /Woke up at the requested time/)
-  assert.equal(parks.length, 1)
-
-  const past = await handlePlatformTool({ ending: false }, deps([]), 'sleep_until', { timestamp: '2020-01-01T00:00:00Z' })
-  assert.equal(past.status, 200)
-  assert.match(past.body.text, /already passed/)
-
-  const far = new Date(Date.now() + 22000 * 1000).toISOString()
-  assert.equal((await handlePlatformTool({ ending: false }, deps([]), 'sleep_until', { timestamp: far })).status, 400)
-  assert.equal((await handlePlatformTool({ ending: false }, deps([]), 'sleep_until', { timestamp: 'nope' })).status, 400)
-})
-
-test('an ending session refuses to park; unknown tools 404', async () => {
-  assert.equal((await handlePlatformTool({ ending: true }, deps([]), 'sleep', { seconds: 5 })).status, 409)
-  assert.equal((await handlePlatformTool({ ending: false }, deps([]), 'nope', {})).status, 404)
+  assert.equal((await call('nope', {})).status, 404)
 })
 
 // Baked run tools import at load time inside opencode's Bun runtime, resolved
