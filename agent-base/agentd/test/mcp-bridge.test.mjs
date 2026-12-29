@@ -71,7 +71,7 @@ test('bridged tool round-trips through a real MCP client/server pair', async () 
 // being tolerated — pin both against a real HTTP server.
 
 import { createServer } from 'node:http'
-import { buildBridgedTools, isConnectionError } from '../drivers/mcp-bridge.mjs'
+import { buildBridgedTools, isConnectionError, patientFetch } from '../drivers/mcp-bridge.mjs'
 
 const PING = { name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} } }
 
@@ -142,6 +142,57 @@ test('bearer rides every request; dead servers degrade; abort rejects fast', asy
     bridge.close()
     srv.close()
   }
+})
+
+test('a server that refuses a request as one too many keeps its tools, and a call is sent once', async () => {
+  const requests = []
+  const inner = statelessMCPServer(requests)
+  let refuse = 2
+  let refused = 0
+  const srv = createServer((req, res) => {
+    if (refuse > 0 && req.method === 'POST') {
+      refuse--
+      refused++
+      res.writeHead(429, { 'retry-after': '1', 'content-type': 'application/json' })
+      return res.end('{"error":"rate limit exceeded"}')
+    }
+    inner.emit('request', req, res)
+  })
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  const url = `http://127.0.0.1:${srv.address().port}/mcp`
+  const bridge = await buildBridgedTools({ svc: { type: 'http', url, headers: { Authorization: 'Bearer t' } } }, () => {})
+  try {
+    assert.deepEqual(bridge.tools.map((t) => t.name), ['mcp__svc__ping'])
+    assert.equal(refused, 2)
+    refuse = 1
+    await assert.rejects(() => bridge.tools[0].execute('tc', {}), /rate limit exceeded/)
+    assert.equal(refused, 3)
+    assert.ok(!requests.some((r) => r.msg?.method === 'tools/call'), 'a refused call is not sent again')
+  } finally {
+    bridge.close()
+    srv.close()
+  }
+})
+
+test('patientFetch waits only for a refusal that names a short wait, and only while there are waits left', async () => {
+  const run = async (status, retryAfter, { waits = 3, init } = {}) => {
+    const waited = []
+    const room = { waits }
+    let sent = 0
+    const answer = () => { sent++; return new Response('x', { status, headers: retryAfter ? { 'retry-after': retryAfter } : {} }) }
+    const patient = patientFetch(room, answer, async (ms) => { waited.push(ms) })
+    const res = await patient('http://x', init)
+    await patient('http://y')
+    return [res.status, sent, waited]
+  }
+  assert.deepEqual(await run(200, '1'), [200, 2, []])
+  assert.deepEqual(await run(503, '1'), [503, 2, []])
+  assert.deepEqual(await run(429), [429, 2, []])
+  assert.deepEqual(await run(429, '60'), [429, 2, []])
+  // Three waits for both requests together, not for each.
+  assert.deepEqual(await run(429, '1'), [429, 5, [1000, 1000, 1000]])
+  assert.deepEqual(await run(429, '1', { waits: 0 }), [429, 2, []])
+  await assert.rejects(run(429, '1', { init: { signal: AbortSignal.abort() } }))
 })
 
 test('the platform alone hears which call of the model a request makes (#2823)', async () => {

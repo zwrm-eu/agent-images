@@ -97,6 +97,31 @@ export function toolDefinitionFor(slug, tool, call, opts = {}) {
   }
 }
 
+// How often, in all, a request refused as one too many is sent again while the
+// servers of a session connect, and the longest wait before each: together well
+// within one server's set-up (SETUP_TIMEOUT_MS) and the control plane's wait for
+// the session.
+const SETUP_WAITS = 3
+const SETUP_WAIT_MS = 1000
+
+// patientFetch sends a request the platform refused as one too many (429) again
+// once it says there is room, while room.waits lasts: it is for connecting, where
+// a refusal costs the session a server's tools. A tool call is not sent again: it
+// may have been stopped meanwhile. Exported for tests.
+export function patientFetch(room, send = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  return async (url, init) => {
+    for (;;) {
+      const res = await send(url, init)
+      const wait = Number(res.headers.get('retry-after')) * 1000
+      if (res.status !== 429 || room.waits <= 0 || !(wait > 0 && wait <= SETUP_WAIT_MS)) return res
+      room.waits--
+      await res.body?.cancel()
+      await sleep(wait)
+      init?.signal?.throwIfAborted()
+    }
+  }
+}
+
 // connectServer opens an MCP client for one server config: Streamable-HTTP
 // ({type:'http', url, headers}) or a local stdio child ({type:'stdio',
 // command, args, env} — image-declared servers, #1676). Returns null for
@@ -126,6 +151,7 @@ async function connectServer(slug, cfg, opts = {}) {
     }
     transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
       requestInit: { headers: cfg.headers },
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
     })
   } else if (cfg.type === 'stdio' && cfg.command) {
     transport = new StdioClientTransport({
@@ -312,10 +338,12 @@ export async function connectServers(servers, log, opts = {}) {
     }
   }
 
+  const room = { waits: SETUP_WAITS }
+  const setupOpts = { ...opts, fetch: patientFetch(room) }
   for (const [slug, cfg] of Object.entries(servers || {})) {
     let client = null
     try {
-      client = await setupWithTimeout(() => connectServer(slug, cfg, opts), `connect ${slug}`,
+      client = await setupWithTimeout(() => connectServer(slug, cfg, setupOpts), `connect ${slug}`,
         (late) => { try { late?.close?.() } catch {} })
       if (!client) {
         log(`mcp bridge: skipping server ${slug} (unsupported type ${cfg.type})`)
@@ -362,6 +390,7 @@ export async function connectServers(servers, log, opts = {}) {
       log(`mcp bridge: server ${slug} unavailable, skipping: ${err?.message || err}`)
     }
   }
+  room.waits = 0
 
   return {
     entries,
