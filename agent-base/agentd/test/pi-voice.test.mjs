@@ -2,7 +2,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, spokenModel, withNote } from '../drivers/pi-voice.mjs'
+import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, cutOffNote, spokenModel, spokenNote, withNote } from '../drivers/pi-voice.mjs'
 
 // The whole of it, word by word: a change here is a change to how every call sounds.
 const NOTE = `[Platform: during a call]
@@ -39,4 +39,11 @@ test('the spoken model never thinks and leaves the catalog as it is', () => {
   assert.deepEqual([...new Set(Object.values(spoken.thinkingLevelMap))], ['none'])
   assert.deepEqual(model, { id: SPOKEN_MODEL, baseUrl: 'https://catalog', thinkingLevelMap: { high: 'high' } })
   assert.equal(spokenModel(model).baseUrl, 'https://catalog')
+})
+
+test('an answer they spoke over is told with how far they heard it', () => {
+  assert.equal(spokenNote(null), SPOKEN_NOTE)
+  assert.equal(spokenNote({ heard: 'It is out.' }), SPOKEN_NOTE + '\n' + cutOffNote('It is out.'))
+  assert.match(cutOffNote('It is out.'), /^They spoke over your answer to what they said before\. Of that answer they heard this much: "It is out\." They did not hear the rest\. Go by what they say now/)
+  assert.match(cutOffNote(''), /^They spoke over your answer to what they said before as it began: they heard no whole sentence of it\. Go by what they say now/)
 })

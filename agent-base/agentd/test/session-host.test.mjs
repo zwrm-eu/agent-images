@@ -936,6 +936,30 @@ function voiceSpec(session, options) {
   return spec
 }
 
+test('a spoken message that cut an answer off says how much of it was heard, to the model alone', async (t) => {
+  const { call: c, host } = await startHost({ spare: 0 })
+  t.after(() => host.close())
+  const session = 'voice-cut-off'
+  const base = `/s/${session}/v1/sessions`
+  platform.reply = () => 'Here.'
+  assert.equal((await c('POST', base, voiceSpec(session))).status, 201)
+  const member = { author: { id: 'alice' }, spoken: true }
+  const post = (body) => c('POST', `${base}/${session}/messages`, { ...member, ...body })
+  assert.equal((await post({ message_id: 'one', text: 'What about the offer?' })).status, 202)
+  await platform.idle(session)
+  assert.equal((await post({ message_id: 'two', text: 'Wait, which Monday?', cut_off: { heard: 'It is out since Monday.' } })).status, 202)
+  await platform.idle(session, 2)
+  assert.equal((await post({ message_id: 'three', text: 'No, the invoice.', cut_off: { heard: '' } })).status, 202)
+  await platform.idle(session, 3)
+  const [first, second, third] = platform.completions.filter((x) => x.session === session).map((x) => texts(x.body).at(-1))
+  assert.doesNotMatch(first, /spoke over|heard/)
+  assert.match(second, /spoken in a call[^]*They spoke over your answer[^]*they heard this much: "It is out since Monday\."[^]*Wait, which Monday\?$/)
+  assert.match(third, /They spoke over your answer to what they said before as it began: they heard no whole sentence of it[^]*No, the invoice\.$/)
+  // The chat keeps the words as they were said.
+  const kept = platform.of(session, 'message.context').map((e) => e.payload.text)
+  assert.deepEqual(kept, ['What about the offer?', 'Wait, which Monday?', 'No, the invoice.'])
+})
+
 test('resuming immediately after a spoken turn preserves the default effort of the chat', async (t) => {
   const { call: c, host } = await startHost({ spare: 0, idle_seconds: 1 })
   t.after(() => host.close())

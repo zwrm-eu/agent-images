@@ -64,7 +64,7 @@ import {
 import { ToolRoom } from './tool-room.mjs'
 import { buildRunTools } from './pi-run-tools.mjs'
 import { MEMORY_READS, platformToolNames } from './run-tools.mjs'
-import { CALL_NOTE, SPOKEN_MODEL, SPOKEN_NOTE, spokenModel, withNote } from './pi-voice.mjs'
+import { CALL_NOTE, SPOKEN_MODEL, spokenModel, spokenNote, withNote } from './pi-voice.mjs'
 import { compactionReserves, keepCompactionReserves, providerForModel, toolBudgetWindow } from './pi-provider.mjs'
 import { READ_FILE_TOOL, keepNewestImages } from '../event-bounds.mjs'
 import { inputTaken } from '../message-context.mjs'
@@ -343,7 +343,7 @@ export async function createPiDriver(s, spec, h) {
     name: 'zwrm-spoken',
     factory: (pi) => {
       pi.on('context', (ev) => {
-        const note = input?.spoken ? SPOKEN_NOTE : input?.readOut ? CALL_NOTE : ''
+        const note = input?.spoken ? spokenNote(input.cutOff) : input?.readOut ? CALL_NOTE : ''
         return note ? { messages: withNote(ev.messages, note) } : undefined
       })
     },
@@ -818,7 +818,7 @@ export async function createPiDriver(s, spec, h) {
   }
 
   // again is a message as it is given to pi once more.
-  const again = ({ id, clientId, text, spoken, model, readOut, taken }) => ({ id, clientId, text, spoken, model, readOut, taken })
+  const again = ({ id, clientId, text, spoken, model, cutOff, readOut, taken }) => ({ id, clientId, text, spoken, model, cutOff, readOut, taken })
 
   // requeue takes what was canceled out of pi's queue, which it only clears whole.
   function requeue() {
@@ -879,9 +879,9 @@ export async function createPiDriver(s, spec, h) {
       }
     },
 
-    queueMessage(text, id = '', { spoken = false, readOut = false, clientId = '' } = {}) {
+    queueMessage(text, id = '', { spoken = false, readOut = false, clientId = '', cutOff = null } = {}) {
       if (closed || finished) return false
-      const next = { id, clientId, text, readOut, ...(spoken ? { spoken, model: spokenInputModel() } : {}) }
+      const next = { id, clientId, text, readOut, ...(spoken ? { spoken, model: spokenInputModel(), cutOff } : {}) }
       // One that waits behind a request leaves the session waiting for its answer.
       if (s.state !== 'blocked' || s.pending.size === 0 && s.parks.size === 0) h.setState(s, 'working')
       // Queued now, it would go with what the interrupt clears.

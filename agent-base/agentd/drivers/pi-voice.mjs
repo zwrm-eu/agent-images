@@ -14,6 +14,23 @@ const READ_OUT = `Write in the language they speak, in a few short, natural sent
 export const SPOKEN_NOTE = `This message was spoken in a call, and your answer is read out to the person as you write it. ${READ_OUT}
 Speech recognition can mishear a name, a number or a date. When they ask for something that changes anything, say in a few words what you understood as you take it on, and ask first where it is unclear.`
 
+// cutOffNote says how much of the answer before was heard when they spoke over it (the
+// control plane works it out from what was played). pi leaves an answer that was stopped
+// out of what the model is given, and one that was whole is there as if all of it had been
+// said: neither tells the model what the person actually heard. It doesn't say that the
+// answer was stopped: one that waits for a yes in the app goes on.
+export function cutOffNote(heard) {
+  const said = heard
+    ? `They spoke over your answer to what they said before. Of that answer they heard this much: "${heard}" They did not hear the rest.`
+    : 'They spoke over your answer to what they said before as it began: they heard no whole sentence of it.'
+  return `${said} Go by what they say now, and take up what they missed only where it still matters, without repeating what they heard.`
+}
+
+// spokenNote is what stands before a spoken message: the note, and what was cut off.
+export function spokenNote(cutOff) {
+  return cutOff ? `${SPOKEN_NOTE}\n${cutOffNote(cutOff.heard)}` : SPOKEN_NOTE
+}
+
 // llmgateway's callNote is this text, which a model routing leaves out of what was asked.
 export const CALL_NOTE = `The person is in a call with you right now, and what you write to them is read out. ${READ_OUT}`
 

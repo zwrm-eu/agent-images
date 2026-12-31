@@ -704,6 +704,9 @@ async function handleCreate(req, res) {
   send(res, 201, { session_id: s.id, state: s.state })
 }
 
+// MAX_HEARD bounds what a call says was heard of an answer: the control plane sends its end.
+const MAX_HEARD = 2000
+
 async function handleMessage(req, res, s) {
   const body = await readBody(req)
   // A message the control plane sends itself (#1910) carries a kind and no
@@ -714,6 +717,8 @@ async function handleMessage(req, res, s) {
   // to its answer (drivers/pi-voice.mjs).
   const spoken = body.spoken === true && !platform
   if (spoken && (!messageId || s.harness !== 'pi')) throw badRequest('a spoken message needs a message_id and the pi harness')
+  // They spoke over the answer before: how much of it they heard, for this answer alone.
+  const cutOff = spoken && typeof body.cut_off?.heard === 'string' ? { heard: body.cut_off.heard.slice(0, MAX_HEARD) } : null
   // It came in during a call, which reads the answer out.
   const readOut = body.read_out === true && !spoken
   if (messageId && s.messageIds.has(messageId)) return send(res, 202, { queued: true, duplicate: true })
@@ -760,7 +765,7 @@ async function handleMessage(req, res, s) {
     ...(messageId ? { message_id: messageId } : {}),
     ...(clientId ? { client_message_id: clientId } : {}),
   }
-  const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId, sentAs, spoken, readOut }
+  const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId, sentAs, spoken, readOut, cutOff }
   // A chat taken back is its member's alone (#2004): a message the control
   // plane authorized just before goes nowhere, pending set-up or not.
   if (!keepsInput(s.authorFilter, input)) return send(res, 409, { error: UNDELIVERED_MESSAGE, state: s.state })
@@ -772,7 +777,7 @@ async function handleMessage(req, res, s) {
   const prompt = pendingCount > 0
     ? `${prepared.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
     : prepared.prompt
-  if (isDone(s) || !s.driver.queueMessage(prompt, messageId, { spoken, readOut, clientId })) {
+  if (isDone(s) || !s.driver.queueMessage(prompt, messageId, { spoken, readOut, clientId, cutOff })) {
     return send(res, 409, { error: 'session is not accepting messages', state: s.state })
   }
   if (pendingCount > 0) s.pendingContexts.splice(0, pendingCount)
@@ -1409,7 +1414,7 @@ function replayHeld(s) {
     const prompt = pendingCount > 0
       ? `${item.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
       : item.prompt
-    if (!s.driver.queueMessage(prompt, item.messageId, { spoken: item.spoken, readOut: item.readOut, clientId: item.visible.client_message_id })) {
+    if (!s.driver.queueMessage(prompt, item.messageId, { spoken: item.spoken, readOut: item.readOut, clientId: item.visible.client_message_id, cutOff: item.cutOff })) {
       log(`session ${s.id}: the restarted harness refused held input; dropping ${items.length - i} message(s)`)
       forgetHeld(s, items.slice(i))
       return
