@@ -466,15 +466,16 @@ export async function createPiDriver(s, spec, h) {
   // The chat's own model while a spoken message is answered on another.
   let ownModel = null
 
-  // spokenInputModel is the model a spoken message is answered on. The chat keeps
+  // spokenInputModel is the model a spoken message is answered on: the one the control
+  // plane names where this session's catalog has it, else SPOKEN_MODEL. The chat keeps
   // its own, which session.setModel would change for good.
-  function spokenInputModel() {
-    const provider = providerForModel(agentDir, SPOKEN_MODEL)
-    const model = provider && modelRuntime.getModel(provider, SPOKEN_MODEL)
-    if (!model) {
-      throw Object.assign(new Error(`model ${SPOKEN_MODEL} is missing from this session's catalog`), { status: 400 })
+  function spokenInputModel(named = '') {
+    for (const id of named && named !== SPOKEN_MODEL ? [named, SPOKEN_MODEL] : [SPOKEN_MODEL]) {
+      const provider = providerForModel(agentDir, id)
+      const model = provider && modelRuntime.getModel(provider, id)
+      if (model) return spokenModel(model, spec.gateway_url)
     }
-    return spokenModel(model, spec.gateway_url)
+    throw Object.assign(new Error(`model ${SPOKEN_MODEL} is missing from this session's catalog`), { status: 400 })
   }
 
   // answerOn has pi go on with the model given, or with the chat's own. pi asks
@@ -879,9 +880,9 @@ export async function createPiDriver(s, spec, h) {
       }
     },
 
-    queueMessage(text, id = '', { spoken = false, readOut = false, clientId = '', cutOff = null } = {}) {
+    queueMessage(text, id = '', { spoken = false, readOut = false, clientId = '', cutOff = null, spokenModel: named = '' } = {}) {
       if (closed || finished) return false
-      const next = { id, clientId, text, readOut, ...(spoken ? { spoken, model: spokenInputModel(), cutOff } : {}) }
+      const next = { id, clientId, text, readOut, ...(spoken ? { spoken, model: spokenInputModel(named), cutOff } : {}) }
       // One that waits behind a request leaves the session waiting for its answer.
       if (s.state !== 'blocked' || s.pending.size === 0 && s.parks.size === 0) h.setState(s, 'working')
       // Queued now, it would go with what the interrupt clears.

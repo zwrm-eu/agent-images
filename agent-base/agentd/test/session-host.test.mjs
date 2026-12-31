@@ -960,6 +960,36 @@ test('a spoken message that cut an answer off says how much of it was heard, to 
   assert.deepEqual(kept, ['What about the offer?', 'Wait, which Monday?', 'No, the invoice.'])
 })
 
+test('a spoken message is answered on the model the control plane names, where the catalog has it', async (t) => {
+  const { call: c, host } = await startHost({ spare: 0 })
+  t.after(() => host.close())
+  const session = 'voice-named-model'
+  const base = `/s/${session}/v1/sessions`
+  platform.reply = () => 'Here.'
+  const spec = voiceSpec(session)
+  const catalog = JSON.parse(spec.hosted.pi_models)
+  const [haiku] = catalog.providers['zwrm-bedrock'].models
+  catalog.providers['zwrm-bedrock'].models.push({ ...haiku, id: 'anthropic/claude-sonnet-5-5', name: 'Claude Sonnet 5.5' })
+  spec.hosted.pi_models = JSON.stringify(catalog)
+  assert.equal((await c('POST', base, spec)).status, 201)
+  const post = (body) => c('POST', `${base}/${session}/messages`, { author: { id: 'alice' }, spoken: true, ...body })
+  assert.equal((await post({ message_id: 'one', text: 'What about the offer?', spoken_model: 'anthropic/claude-sonnet-5-5' })).status, 202)
+  await platform.idle(session)
+  // One the catalog lacks, and none: the daemon's own.
+  assert.equal((await post({ message_id: 'two', text: 'And the invoice?', spoken_model: 'anthropic/claude-nobody' })).status, 202)
+  await platform.idle(session, 2)
+  assert.equal((await post({ message_id: 'three', text: 'And the order?' })).status, 202)
+  await platform.idle(session, 3)
+  // What is typed stays on the chat's own model, and the named one is asked without thinking too.
+  assert.equal((await say(c, session, 'Typed')).status, 202)
+  await platform.idle(session, 4)
+  assert.deepEqual(asked(session), [
+    { model: 'anthropic/claude-sonnet-5-5', effort: 'none', note: true }, HAIKU, HAIKU,
+    { model: spec.model, effort: asked(session)[3].effort, note: false },
+  ])
+  assert.notEqual(asked(session)[3].effort, 'none')
+})
+
 test('resuming immediately after a spoken turn preserves the default effort of the chat', async (t) => {
   const { call: c, host } = await startHost({ spare: 0, idle_seconds: 1 })
   t.after(() => host.close())

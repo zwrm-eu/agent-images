@@ -719,6 +719,8 @@ async function handleMessage(req, res, s) {
   if (spoken && (!messageId || s.harness !== 'pi')) throw badRequest('a spoken message needs a message_id and the pi harness')
   // They spoke over the answer before: how much of it they heard, for this answer alone.
   const cutOff = spoken && typeof body.cut_off?.heard === 'string' ? { heard: body.cut_off.heard.slice(0, MAX_HEARD) } : null
+  // The model the deployment has it answered on, where the session's catalog has it.
+  const spokenModel = spoken && typeof body.spoken_model === 'string' ? body.spoken_model.trim().slice(0, 200) : ''
   // It came in during a call, which reads the answer out.
   const readOut = body.read_out === true && !spoken
   if (messageId && s.messageIds.has(messageId)) return send(res, 202, { queued: true, duplicate: true })
@@ -765,7 +767,7 @@ async function handleMessage(req, res, s) {
     ...(messageId ? { message_id: messageId } : {}),
     ...(clientId ? { client_message_id: clientId } : {}),
   }
-  const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId, sentAs, spoken, readOut, cutOff }
+  const input = { prompt: prepared.prompt, visible: visibleMessage, authorId: author?.id || '', platform: Boolean(platform), messageId, sentAs, spoken, readOut, cutOff, spokenModel }
   // A chat taken back is its member's alone (#2004): a message the control
   // plane authorized just before goes nowhere, pending set-up or not.
   if (!keepsInput(s.authorFilter, input)) return send(res, 409, { error: UNDELIVERED_MESSAGE, state: s.state })
@@ -777,7 +779,7 @@ async function handleMessage(req, res, s) {
   const prompt = pendingCount > 0
     ? `${prepared.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
     : prepared.prompt
-  if (isDone(s) || !s.driver.queueMessage(prompt, messageId, { spoken, readOut, clientId, cutOff })) {
+  if (isDone(s) || !s.driver.queueMessage(prompt, messageId, { spoken, readOut, clientId, cutOff, spokenModel })) {
     return send(res, 409, { error: 'session is not accepting messages', state: s.state })
   }
   if (pendingCount > 0) s.pendingContexts.splice(0, pendingCount)
@@ -1414,7 +1416,7 @@ function replayHeld(s) {
     const prompt = pendingCount > 0
       ? `${item.prompt}\n\n${s.pendingContexts.slice(0, pendingCount).join('\n\n')}`
       : item.prompt
-    if (!s.driver.queueMessage(prompt, item.messageId, { spoken: item.spoken, readOut: item.readOut, clientId: item.visible.client_message_id, cutOff: item.cutOff })) {
+    if (!s.driver.queueMessage(prompt, item.messageId, { spoken: item.spoken, readOut: item.readOut, clientId: item.visible.client_message_id, cutOff: item.cutOff, spokenModel: item.spokenModel })) {
       log(`session ${s.id}: the restarted harness refused held input; dropping ${items.length - i} message(s)`)
       forgetHeld(s, items.slice(i))
       return

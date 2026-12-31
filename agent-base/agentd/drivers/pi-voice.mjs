@@ -9,10 +9,13 @@ import { platformBlock } from '../message-context.mjs'
 
 export const SPOKEN_MODEL = 'anthropic/claude-haiku-5-5'
 
-const READ_OUT = `Write in the language they speak, in a few short, natural sentences, with nothing that can't be read out: no lists, tables, links or markup. What is long or has to be exact, such as a table, a document or an address, goes into the chat as a file or into work you hand on; say in a sentence that it is there.`
+// How an answer that is read out is written. Every call sounds as this says: the tests hold
+// it word for word, and llmgateway's callNote is the same text.
+const READ_OUT = `Talk as a person does on the phone, in the language they speak: the answer first, in one to three short sentences, and more only where they ask for more. Don't praise the question, don't sum up at the end and don't offer further help. Nothing that can't be read out: no lists, tables, links, markup or emoji, and numbers, dates and times the way one says them. What is long or has to be exact, such as a table, a document or an address, goes into the chat as a file or into work you hand on; say in a sentence that it is there.`
 
 export const SPOKEN_NOTE = `This message was spoken in a call, and your answer is read out to the person as you write it. ${READ_OUT}
-Speech recognition can mishear a name, a number or a date. When they ask for something that changes anything, say in a few words what you understood as you take it on, and ask first where it is unclear.`
+If looking something up or doing something will take a moment, say in a few words of your own what you are doing before you start, so that they don't wait in silence. What you already know, answer at once.
+Speech recognition can mishear a name, a number or a date, and it writes down a stray word or someone talking nearby as if it had been said to you. When they ask for something that changes anything, say in a few words what you understood as you take it on, and ask first where it is unclear, one thing at a time. Where you can't tell what they meant, ask one short question instead of guessing.`
 
 // cutOffNote says how much of the answer before was heard when they spoke over it (the
 // control plane works it out from what was played). pi leaves an answer that was stopped
@@ -23,7 +26,9 @@ export function cutOffNote(heard) {
   const said = heard
     ? `They spoke over your answer to what they said before. Of that answer they heard this much: "${heard}" They did not hear the rest.`
     : 'They spoke over your answer to what they said before as it began: they heard no whole sentence of it.'
-  return `${said} Go by what they say now, and take up what they missed only where it still matters, without repeating what they heard.`
+  // A noise or a voice nearby stops an answer like anything they say: then it goes on.
+  const stray = heard ? 'go on from where they stopped hearing' : 'give that answer again'
+  return `${said} Go by what they say now, and take up what they missed only where it still matters, without repeating what they heard. Where what they say now is plainly not meant for you, such as a stray word or someone talking nearby, don't ask about it: ${stray}.`
 }
 
 // spokenNote is what stands before a spoken message: the note, and what was cut off.
